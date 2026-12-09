@@ -11,7 +11,8 @@
   function nextState(s, g, now = Date.now()) {
     s = s ? { ...s } : { interval: 0, ease: 2.5, reps: 0, lapses: 0, first: ymd(now) }; // first：初めて答えた日（今週のまとめに使う）
     if (g === "again") { s.ease = Math.max(1.3, s.ease - 0.2); s.lapses++; s.reps = 0; s.interval = 0; }
-    else if (g === "hard") { s.ease = Math.max(1.3, s.ease - 0.15); s.interval = Math.max(1, Math.round(s.interval * 1.2)); s.reps++; }
+    // hard：間隔は1.2倍、少なくとも1日は延ばす（v0.32.0。以前は1日のまま延びず、80〜89点の文が毎日の復習に残り続けた）
+    else if (g === "hard") { s.ease = Math.max(1.3, s.ease - 0.15); s.interval = Math.max(s.interval + 1, Math.round(s.interval * 1.2)); s.reps++; }
     else if (g === "good") { s.interval = s.reps === 0 ? 1 : s.reps === 1 ? 3 : Math.round(s.interval * s.ease); s.reps++; }
     else { s.interval = s.reps === 0 ? 3 : Math.round(Math.max(s.interval, 1) * s.ease * 1.3); s.ease += 0.15; s.reps++; }
     // 「もう一度」（interval 0）も次回は明日。今日のうちに出し直すのは画面側で1回だけ（何度も今日の復習に戻り、終わらなくなるため）
@@ -72,6 +73,26 @@
     const due = queue.filter((x) => cards[x.id]);
     if (due.length <= limit) return { queue, held: 0 };
     return { queue: due, held: queue.length - due.length };
+  }
+
+  /* ---------- 1日の復習の上限（v0.32.0） ---------- */
+  const REVIEW_CAP = { word: 30, sentence: 10 }; // 1日に出す復習の上限（初期値。設定タブで変更）
+  const PAUSE_NEW_SENT_AT = 10; // シャドーイングの復習待ちがこれを超えた日は、新しい文を出さない
+
+  /**
+   * 復習を1日の上限までに絞る。上限に入らなかった復習は期限のまま残り、翌日以降に出る（予定は書き換えない）。
+   * 出す順：前回「もう一度」だったもの → 期限を長く過ぎているもの。新しい項目（カードなし）はそのまま後ろに付ける。
+   * doneToday は今日すでに答えた復習の数（読み込み直しても上限を超えないように）。deferred は回した復習の数
+   */
+  function capReviews(queue, cards, cap, doneToday = 0) {
+    const rev = queue.filter((x) => cards[x.id]), fresh = queue.filter((x) => !cards[x.id]);
+    const lapsed = (c) => (c.reps === 0 && c.lapses > 0 ? 0 : 1);
+    const sorted = rev.map((x, i) => ({ x, i })).sort((a, b) => {
+      const A = cards[a.x.id], B = cards[b.x.id];
+      return lapsed(A) - lapsed(B) || (A.due || 0) - (B.due || 0) || a.i - b.i;
+    }).map((o) => o.x);
+    const room = Math.max(0, cap - Math.max(0, doneToday || 0));
+    return { queue: [...sorted.slice(0, room), ...fresh], deferred: Math.max(0, sorted.length - room) };
   }
 
   /** 一度「覚えた」側に進んだ単語は、逆向き（日本語と例文の穴埋めから英語を言う）で出す */
@@ -944,5 +965,5 @@
     return BADGES.map(([id, name, desc, key, goal]) => { const cur = Math.max(0, +((c || {})[key]) || 0); return { id, name, desc, cur: Math.min(cur, goal), goal, done: cur >= goal }; });
   }
 
-  return { retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
+  return { retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
 });

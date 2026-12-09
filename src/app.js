@@ -2,7 +2,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const S = window.SRS;
-const APP_VERSION = "0.31.0";
+const APP_VERSION = "0.32.0";
 try { document.getElementById("app-ver").textContent = "v" + APP_VERSION; } catch (e) {}
 const SPK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
 const SLOW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="3"/></svg>';
@@ -11,7 +11,7 @@ const MIC = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-w
 /* ---------- 状態 ---------- */
 let data = { words: [], sentences: [], phrases: [], cards: { word: {}, sentence: {}, compose: {}, dict: {} }, settings: {} };
 let loaded = false;
-const defaults = { newPerDay: 5, newSentencesPerDay: 5, composePerDay: 5, dictPerDay: 3, newLog: { date: "", count: 0 }, newSentLog: { date: "", count: 0 }, composeLog: { date: "", count: 0 }, dictLog: { date: "", count: 0 }, quiz: { total: 0, correct: 0 }, hideText: false, strictness: "strict", prosody: false };
+const defaults = { newPerDay: 5, newSentencesPerDay: 5, reviewCapWord: 30, reviewCapSent: 10, revWordLog: { date: "", count: 0 }, revSentLog: { date: "", count: 0 }, composePerDay: 5, dictPerDay: 3, newLog: { date: "", count: 0 }, newSentLog: { date: "", count: 0 }, composeLog: { date: "", count: 0 }, dictLog: { date: "", count: 0 }, quiz: { total: 0, correct: 0 }, hideText: false, strictness: "strict", prosody: false };
 const st = () => data.settings;
 const TALK_GOAL = 1; // 1日の会話の目安（回）。上の「会話」の数は今日の残り
 
@@ -35,6 +35,10 @@ let settingsTimer = null;
 function saveSettings() { clearTimeout(settingsTimer); settingsTimer = setTimeout(() => queueSave(() => api("settings", { method: "PUT", body: JSON.stringify(st()) })), 400); }
 /* 定着率：7日以上あけた復習の結果を、週ごとに設定へ記録する（単語・文・瞬間作文・ディクテーション） */
 function noteRetention(kind, prev, g) { if (S.recordRetention((st().retention = st().retention || {}), kind, prev, g)) saveSettings(); }
+/** 今日の数（日付が変わっていれば0） */
+const todayLog = (key) => (st()[key] && st()[key].date === S.ymd() ? st()[key].count : 0);
+/** 期限が来ていた復習か（その場の出し直しや、時期の来ていない追加の練習は数えない） */
+const wasDue = (card) => !!(card && (card.due || 0) <= S.startOfDay());
 function bumpLog(key) { const today = S.ymd(); if (!st()[key] || st()[key].date !== today) st()[key] = { date: today, count: 0 }; st()[key].count++; }
 
 /* ---------- 読み上げ：Azure ニューラル音声（女性）。使えないときだけブラウザ内蔵 ---------- */
@@ -249,7 +253,7 @@ async function say(text, rate) {
 const fmtNext = (d) => (d === 0 ? "このあと" : d === 1 ? "明日" : d < 30 ? d + "日後" : Math.round(d / 30) + "か月後");
 
 /* ================= 単語（間隔反復） ================= */
-let wQueue = [], wCur = null, revealed = false, wDone = 0, wHeld = 0;
+let wQueue = [], wCur = null, revealed = false, wDone = 0, wHeld = 0, wDefer = 0;
 /* 1枚の単語の出し方（v0.20.0、v0.21.0 で「聞いて意味を選ぶ」を追加。決め方は srs.js の wordMode）
    mc       ：英語 → 意味を4択で選んでから答えを見る（間違えたら「もう一度」）
    rev      ：一度覚えた単語は逆向き。日本語の意味と例文の穴埋めを見て、英語を声で言う（Speech で判定）
@@ -274,7 +278,9 @@ function buildWordQueue() {
   const q = S.buildQueue(data.words, data.cards.word, st().newLog, st().newPerDay, "category", "tech", "general");
   // 復習待ちが多い日は、新しい単語を止めて復習を先に終わらせる
   const c = S.capNew(q, data.cards.word);
-  wQueue = c.queue; wHeld = c.held;
+  // 復習は1日の上限まで（v0.32.0）。残りは期限のまま、翌日以降に出す
+  const r = S.capReviews(c.queue, data.cards.word, st().reviewCapWord ?? S.REVIEW_CAP.word, todayLog("revWordLog"));
+  wQueue = r.queue; wHeld = c.held; wDefer = r.deferred;
   setWordCur(wQueue.shift());
 }
 function counts() {
@@ -301,7 +307,7 @@ function renderStudy() {
   counts();
   if (!loaded) { v.innerHTML = emptyCard("読み込んでいます", "単語と学習記録を取得しています。"); return; }
   if (!data.words.length) { v.innerHTML = emptyCard("まだ単語がありません", "「設定」タブの「データ管理」→「初期データを取り込む」から、単語と文を入れてください。"); return; }
-  if (!wCur) { v.innerHTML = emptyCard("今日の単語は終わりです", (wDone ? wDone + "枚を学習しました。" : "") + (wHeld ? `復習がたまっているので、今日の新しい単語（${wHeld}語）はお休みにしました。` : "") + "次はシャドーイングに進みましょう。"); return; }
+  if (!wCur) { v.innerHTML = emptyCard("今日の単語は終わりです", (wDone ? wDone + "枚を学習しました。" : "") + (wHeld ? `復習がたまっているので、今日の新しい単語（${wHeld}語）はお休みにしました。` : "") + (wDefer ? `残りの復習${wDefer}語は、明日以降に回します。` : "") + "次はシャドーイングに進みましょう。"); return; }
   const w = wCur, s = data.cards.word[w.id];
   const rev = wMode === "rev";
   let h = `<article class="card" aria-live="polite">
@@ -407,6 +413,7 @@ async function wordListen() {
 function gradeWord(g) {
   const w = wCur; if (!w) return;
   const wasNew = !data.cards.word[w.id];
+  if (wasDue(data.cards.word[w.id])) bumpLog("revWordLog"); // 1日の復習の上限に数える
   noteRetention("word", data.cards.word[w.id], g);
   data.cards.word[w.id] = S.nextState(data.cards.word[w.id], g);
   saveCard("word", w.id);
@@ -428,6 +435,7 @@ const sExtra = new Set(); // 苦手な音の練習でシャドーイングに足
    ask：思い出す → shown：答え合わせ → ok / ng：自己判定（ng なら発音の点にかかわらず明日また出す） */
 let sRecall = { id: null, state: "ask" };
 const recallOf = (s) => (s && s.phrase ? (sRecall.id === s.id ? sRecall.state : "ask") : "none");
+let sHeld = 0, sDefer = 0;
 let sQueue = [], sCur = null, sBest = null, sResult = null, sShowJa = false, recording = false, sDone = 0, openWord = -1;
 let drill = null; // 単語の発音練習 { sid, w, res, tries, passes, msg }
 let drillRec = false; // 単語の練習で録音中（音量メーターを単語の枠に出す）
@@ -441,7 +449,11 @@ function recButtonHTML(id, active, idleLabel) {
   return `<button class="btn primary" id="${id}" ${recording ? "disabled" : ""}>${MIC}${idleLabel}</button>`;
 }
 function buildSentenceQueue() {
-  const q = S.buildQueue(data.sentences, data.cards.sentence, st().newSentLog, st().newSentencesPerDay, "category", "conference", "conversation");
+  const q0 = S.buildQueue(data.sentences, data.cards.sentence, st().newSentLog, st().newSentencesPerDay, "category", "conference", "conversation");
+  // 復習待ちが多い日は新しい文を止め、復習は1日の上限まで（v0.32.0）。残りは期限のまま、翌日以降に出す
+  const c = S.capNew(q0, data.cards.sentence, S.PAUSE_NEW_SENT_AT);
+  const r = S.capReviews(c.queue, data.cards.sentence, st().reviewCapSent ?? S.REVIEW_CAP.sentence, todayLog("revSentLog"));
+  const q = r.queue; sHeld = c.held; sDefer = r.deferred;
   // フレーズ帳の新しい表現は、期限の来た復習のすぐ後（ほかの新しい文より先）に出す
   const isNewPhrase = (x) => x.phrase && !data.cards.sentence[x.id];
   const rest = q.filter((x) => !isNewPhrase(x));
@@ -461,7 +473,7 @@ function renderShadow() {
   counts();
   if (!loaded) { v.innerHTML = emptyCard("読み込んでいます", ""); return; }
   if (!data.sentences.length) { v.innerHTML = emptyCard("まだ文がありません", "「設定」タブの「データ管理」から初期データを取り込んでください。"); return; }
-  if (!sCur) { v.innerHTML = emptyCard("今日の文は終わりです", (sDone ? sDone + "文を練習しました。" : "") + "仕上げに「練習」をどうぞ。"); return; }
+  if (!sCur) { v.innerHTML = emptyCard("今日の文は終わりです", (sDone ? sDone + "文を練習しました。" : "") + (sHeld ? `復習がたまっているので、今日の新しい文（${sHeld}文）はお休みにしました。` : "") + (sDefer ? `残りの復習${sDefer}文は、明日以降に回します。` : "") + "仕上げに「練習」をどうぞ。"); return; }
   const s = sCur, c = data.cards.sentence[s.id];
   if (drill && drill.sid !== s.id) drill = null;
   const rc = recallOf(s);
@@ -1047,6 +1059,7 @@ function nextSentence() {
     // 苦手な音の練習で足した文（復習の時期がまだ来ていない）は、予定を進めない。最高点は記録し、「もう一度」なら明日に前倒し
     const extra = sExtra.has(s.id) && prev && prev.due > Date.now();
     if (!extra) noteRetention("sentence", prev, g);
+    if (!extra && wasDue(prev)) bumpLog("revSentLog"); // 1日の復習の上限に数える
     const next = extra ? (g === "again" ? S.applyTalkUse(prev, false) : { ...prev }) : S.nextState(prev, g);
     next.best = Math.max(prev && prev.best != null ? prev.best : 0, sBest);
     data.cards.sentence[s.id] = next;
@@ -1949,9 +1962,11 @@ function renderSettings() {
   v.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">
     <div class="card settings">
       <h2 class="set-h">📚 学習の量</h2>
-      <p class="note" style="margin:-8px 0 0">1日に出す新しい単語・文の数</p>
+      <p class="note" style="margin:-8px 0 0">1日に出す新しい単語・文の数と、復習の上限（超えた分は翌日以降に回す）</p>
       <label for="npd">1日の新しい単語 <select id="npd">${[5, 10, 15, 20].map((n) => `<option ${n === st().newPerDay ? "selected" : ""}>${n}</option>`).join("")}</select> 語</label>
       <label for="nsd">1日の新しい文 <select id="nsd">${[3, 5, 8, 10].map((n) => `<option ${n === st().newSentencesPerDay ? "selected" : ""}>${n}</option>`).join("")}</select> 文</label>
+      <label for="rcw">1日の単語の復習 <select id="rcw">${[20, 30, 40, 60].map((n) => `<option ${n === (st().reviewCapWord ?? S.REVIEW_CAP.word) ? "selected" : ""}>${n}</option>`).join("")}</select> 語まで</label>
+      <label for="rcs">1日の文の復習 <select id="rcs">${[5, 10, 15, 20].map((n) => `<option ${n === (st().reviewCapSent ?? S.REVIEW_CAP.sentence) ? "selected" : ""}>${n}</option>`).join("")}</select> 文まで</label>
     </div>
     <div class="card settings">
       <h2 class="set-h">💴 Azure の費用</h2>
@@ -1999,6 +2014,8 @@ function renderSettings() {
   </div>`;
   $("npd").onchange = (e) => { st().newPerDay = +e.target.value; saveSettings(); buildWordQueue(); renderStudy(); };
   $("nsd").onchange = (e) => { st().newSentencesPerDay = +e.target.value; saveSettings(); buildSentenceQueue(); renderShadow(); };
+  $("rcw").onchange = (e) => { st().reviewCapWord = +e.target.value; saveSettings(); buildWordQueue(); renderStudy(); };
+  $("rcs").onchange = (e) => { st().reviewCapSent = +e.target.value; saveSettings(); buildSentenceQueue(); renderShadow(); };
   $("strict").onchange = (e) => { st().strictness = e.target.value; saveSettings(); renderShadow(); };
   $("prosody").onchange = (e) => { st().prosody = e.target.checked; saveSettings(); };
   if ($("cost-reload")) $("cost-reload").onclick = () => { costInfo = undefined; renderSettings(); };
