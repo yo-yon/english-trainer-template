@@ -21,6 +21,30 @@ test("habitRings：残り0は満タン、会話は回数", () => {
   assert.equal(z.w.p, 1);
 });
 
+test("habitCounts：5分だけモードは、取り組んだリングのどれか1つが満タンなら数える（v0.31.0）", () => {
+  // シャドーイングだけ満タン
+  const sh = S.habitRings({ w: 2, s: 5, t: 0 }, { w: 8, s: 0 });
+  assert.equal(S.habitCounts({ w: 2, s: 5, t: 0, f: 1 }, sh), true);
+  assert.equal(S.habitCounts({ w: 2, s: 5, t: 0 }, sh), false);
+  // 会話だけ1回
+  const tk = S.habitRings({ w: 0, s: 0, t: 1 }, { w: 10, s: 5 });
+  assert.equal(S.habitCounts({ t: 1, f: 1 }, tk), true);
+  // 今日の文が0件（最初から満タン）でも、取り組んでいなければ数えない
+  const empty = S.habitRings({ w: 1, s: 0, t: 0 }, { w: 9, s: 0 });
+  assert.equal(empty.s.p, 1);
+  assert.equal(S.habitCounts({ w: 1, f: 1 }, empty), false);
+  assert.equal(S.habitFiveP({ w: 1 }, empty), 0.1);
+});
+
+test("habitFiveNext：途中のもの（いちばん進んだもの）、なければ単語から", () => {
+  const r = S.habitRings({ w: 2, s: 3, t: 0 }, { w: 8, s: 2 });
+  assert.equal(S.habitFiveNext({ w: 2, s: 3 }, r), "s");
+  const z = S.habitRings({}, { w: 10, s: 5 });
+  assert.equal(S.habitFiveNext({}, z), "w");
+  const noWords = S.habitRings({}, { w: 0, s: 5 });
+  assert.equal(S.habitFiveNext({}, noWords), "s");
+});
+
 test("habitCounts：3つ満タン、または5分だけモードで単語が満タン。何もしていない日は数えない", () => {
   const full = S.habitRings({ w: 3, s: 2, t: 1 }, { w: 0, s: 0 });
   assert.equal(S.habitCounts({ w: 3, s: 2, t: 1 }, full), true);
