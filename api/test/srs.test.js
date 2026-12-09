@@ -520,3 +520,29 @@ test("抑揚：区切り不足が続いても助言は1つ、文の最初の単�
   assert.equal(p.tips.length, 1);
   assert.equal(S.prosodyNotes({ pros: 90, words: [{ w: "hi" }] }).tips.length, 0);
 });
+
+test("hard でも間隔は少なくとも1日ずつ延びる（1日のまま止まらない、v0.32.0）", () => {
+  let s = S.nextState(undefined, "good", NOW);
+  const iv = [];
+  for (let i = 0; i < 4; i++) { s = S.nextState(s, "hard", NOW); iv.push(s.interval); }
+  assert.deepEqual(iv, [2, 3, 4, 5]);
+  assert.equal(S.nextState({ interval: 20, ease: 2.5, reps: 3, lapses: 0 }, "hard", NOW).interval, 24);
+});
+
+test("capReviews は復習を上限までに絞り、もう一度 → 期限の古い順に出す。新規は残す（v0.32.0）", () => {
+  const cards = {
+    a: { due: 300, reps: 2, lapses: 0 }, b: { due: 100, reps: 3, lapses: 0 },
+    c: { due: 200, reps: 0, lapses: 1 }, d: { due: 50, reps: 1, lapses: 0 },
+  };
+  const q = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }, { id: "n1" }];
+  const r = S.capReviews(q, cards, 3);
+  assert.deepEqual(r.queue.map((x) => x.id), ["c", "d", "b", "n1"]);
+  assert.equal(r.deferred, 1);
+  // 今日すでに2つ答えていれば、残りは1つ
+  const r2 = S.capReviews(q, cards, 3, 2);
+  assert.deepEqual(r2.queue.map((x) => x.id), ["c", "n1"]);
+  assert.equal(r2.deferred, 3);
+  // 上限以下ならそのまま（並べ替えのみ）
+  assert.equal(S.capReviews(q, cards, 30).deferred, 0);
+  assert.equal(S.capReviews(q, cards, 2, 9).queue.length, 1);
+});
