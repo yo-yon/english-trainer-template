@@ -789,11 +789,26 @@
     const ring = (done, rest) => ({ done, total: done + rest, p: rest <= 0 ? 1 : done / (done + rest) });
     return { w: ring(d.w || 0, Math.max(0, l.w || 0)), s: ring(d.s || 0, Math.max(0, l.s || 0)), t: { done: d.t || 0, total: talkGoal, p: Math.min(1, (d.t || 0) / talkGoal) } };
   }
-  /** 今日を1日分として数えるか：3つが満タン、または5分だけモードで単語が満タン。何もしていない日は数えない */
+  /**
+   * 5分だけモードの進み具合（0〜1）：単語・シャドーイング・会話のうち、1回以上取り組んだリングでいちばん進んだもの（v0.31.0）。
+   * 今日の分が0件のリングは最初から満タン扱いなので、取り組んでいないリングは数えない
+   */
+  function habitFiveP(day, rings) {
+    const d = day || {};
+    return Math.max(0, ...["w", "s", "t"].map((k) => ((d[k] || 0) > 0 ? Math.min(1, rings[k].p) : 0)));
+  }
+  /** 5分だけモードで次に勧めるリング：途中のもの（いちばん進んだもの）、なければ単語 → シャドーイング → 会話の順にまだ満タンでないもの */
+  function habitFiveNext(day, rings) {
+    const d = day || {};
+    const open = ["w", "s", "t"].filter((k) => rings[k].p < 1);
+    const started = open.filter((k) => (d[k] || 0) > 0).sort((a, b) => rings[b].p - rings[a].p);
+    return started[0] || open[0] || null;
+  }
+  /** 今日を1日分として数えるか：3つが満タン、または5分だけモードで取り組んだリングのどれか1つが満タン。何もしていない日は数えない */
   function habitCounts(day, rings) {
     const d = day || {};
     if (!((d.w || 0) + (d.s || 0) + (d.t || 0))) return false;
-    if (d.f && rings.w.p >= 1) return true;
+    if (d.f && habitFiveP(d, rings) >= 1) return true;
     return rings.w.p >= 1 && rings.s.p >= 1 && rings.t.p >= 1;
   }
   /**
@@ -929,5 +944,5 @@
     return BADGES.map(([id, name, desc, key, goal]) => { const cur = Math.max(0, +((c || {})[key]) || 0); return { id, name, desc, cur: Math.min(cur, goal), goal, done: cur >= goal }; });
   }
 
-  return { retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
+  return { retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
 });

@@ -2,7 +2,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const S = window.SRS;
-const APP_VERSION = "0.29.1";
+const APP_VERSION = "0.31.0";
 try { document.getElementById("app-ver").textContent = "v" + APP_VERSION; } catch (e) {}
 const SPK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
 const SLOW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="3"/></svg>';
@@ -2326,8 +2326,8 @@ function habitTick(kind, extra) {
 }
 function checkCleared() {
   const h = habit(), d = habitDay(), r = todayRings();
-  // その日の進み具合（%）。記録のカレンダーの濃さに使う。5分だけモードの日は単語のリングだけ
-  d.p = Math.round((d.f ? r.w.p : (r.w.p + r.s.p + r.t.p) / 3) * 100);
+  // その日の進み具合（%）。記録のカレンダーの濃さに使う。5分だけモードの日は、取り組んだリングでいちばん進んだもの
+  d.p = Math.round((d.f ? S.habitFiveP(d, r) : (r.w.p + r.s.p + r.t.p) / 3) * 100);
   if (!d.c && S.habitCounts(d, r)) {
     d.c = 1;
     const sc = S.habitScan(h, S.ymd());
@@ -2455,20 +2455,19 @@ function renderToday() {
   const today = S.ymd(), h = habit(), d = h.days[today] || {};
   const r = todayRings(), sc = S.habitScan(h, today), week = S.habitWeek(h, today, sc);
   const five = !!d.f, done = !!d.c;
-  // 次にやること：5分だけモードは単語だけ、ふだんは単語 → シャドーイング → 会話の順に、まだ満タンでないもの
-  const order = five ? ["w"] : ["w", "s", "t"];
-  const nextKey = order.find((k) => r[k].p < 1) || (done ? ["w", "s", "t"].find((k) => r[k].p < 1) : null);
+  // 次にやること：5分だけモードは途中のもの（なければ単語から）、ふだんは単語 → シャドーイング → 会話の順に、まだ満タンでないもの
+  const nextKey = five && !done ? S.habitFiveNext(d, r) : ["w", "s", "t"].find((k) => r[k].p < 1) || null;
   const NEXT = {
     w: { tab: "study", title: r.w.done ? "単語を続ける" : "単語から始める", sub: `残り ${r.w.total - r.w.done}語` },
     s: { tab: "shadow", title: r.s.done ? "シャドーイングを続ける" : "シャドーイングを始める", sub: `残り ${r.s.total - r.s.done}文` },
     t: { tab: "talk", title: "会話を1つ練習する", sub: "場面を選んで、振り返りまで" },
   };
-  const restNote = five ? "5分だけモードでは任意" : "";
+  const restNote = five ? "どれか1つでOK" : "";
   const legend = [
-    ["w", "単語", "var(--accent)", r.w.total ? `${r.w.done} / ${r.w.total}語` : "今日の分はありません", ""],
+    ["w", "単語", "var(--accent)", r.w.total ? `${r.w.done} / ${r.w.total}語` : "今日の分はありません", restNote],
     ["s", "シャドーイング", "var(--easy)", r.s.total ? `${r.s.done} / ${r.s.total}文` : "今日の分はありません", restNote],
     ["t", "会話", "var(--stress)", `${r.t.done} / ${r.t.total}回`, restNote],
-  ].map(([k, name, c, det, extra]) => `<div class="lg${extra ? " opt" : ""}"><span class="sw" style="background:${c}"></span><span class="grow"><b>${name}</b><span class="note">${det}${r[k].p >= 1 && r[k].total ? "　済み" : ""}${extra ? `（${extra}）` : ""}</span></span></div>`).join("");
+  ].map(([k, name, c, det, extra]) => (extra = r[k].total ? extra : "", `<div class="lg"><span class="sw" style="background:${c}"></span><span class="grow"><b>${name}</b><span class="note">${det}${r[k].p >= 1 && r[k].total ? "　済み" : ""}${extra ? `（${extra}）` : ""}</span></span></div>`)).join("");
   const ret = S.retentionSummary(st().retention || {}, 1);
   const wkStart = S.weekOf(today);
   const daysThisWeek = Object.entries(sc.states).filter(([dt, x]) => dt >= wkStart && x === "done").length + (sc.todayDone ? 1 : 0);
@@ -2506,14 +2505,14 @@ function renderToday() {
       </article>
       ${nextBtn}
       <article class="card fiverow">
-        <div class="grow"><label for="five-sw"><b>5分だけモード</b></label><span class="note" style="display:block">忙しい日は、単語を終えれば1日分にします（今日だけ）</span></div>
+        <div class="grow"><label for="five-sw"><b>5分だけモード</b></label><span class="note" style="display:block">忙しい日は、単語・シャドーイング・会話のどれか1つを終えれば1日分にします（今日だけ）</span></div>
         <button id="five-sw" class="switch" role="switch" aria-checked="${five}" data-five><span></span></button>
       </article>
       <div class="statrow">
         <div class="card mini"><span class="note">定着率（今週）</span><b>${ret.total.rate == null ? "—" : ret.total.rate + "%"}</b></div>
         <div class="card mini"><span class="note">今週の学習日</span><b>${daysThisWeek}日</b></div>
       </div>
-      <p class="note" style="margin:0">1日分の数え方：3つのリングが埋まる日、または5分だけモードで単語を終えた日。休んだ日は、週に1枚のお休み券を自動で使い、連続日数は切れません（増えもしません）。</p>
+      <p class="note" style="margin:0">1日分の数え方：3つのリングが埋まる日、または5分だけモードでどれか1つのリングを埋めた日。休んだ日は、週に1枚のお休み券を自動で使い、連続日数は切れません（増えもしません）。</p>
     </div>
     <div class="today-more">
       ${retentionTrendHTML(today)}
