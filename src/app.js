@@ -2,7 +2,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const S = window.SRS;
-const APP_VERSION = "0.32.0";
+const APP_VERSION = "0.33.0";
 try { document.getElementById("app-ver").textContent = "v" + APP_VERSION; } catch (e) {}
 const SPK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
 const SLOW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="3"/></svg>';
@@ -2295,8 +2295,9 @@ TABS.forEach((t) => ($("tab-" + t).onclick = () => tab(t)));
 document.addEventListener("click", (e) => {
   unlockAudio();
   const s = e.target.closest("[data-say]"); if (s) { say(s.dataset.say, s.dataset.rate ? +s.dataset.rate : 0.9); return; }
-  const scb = e.target.closest("[data-scene]"); if (scb) { startTalk(scb.dataset.scene); return; }
+  // ＋保存のボタンは data-scene（保存先の場面名）も持つので、場面のボタンより先に調べる（v0.33.0 で修正。以前は会話の道具を保存できなかった）
   const sp = e.target.closest("[data-phrase]"); if (sp) { savePhrase(sp); return; }
+  const scb = e.target.closest("[data-scene]"); if (scb) { startTalk(scb.dataset.scene); return; }
   const dp = e.target.closest("[data-del-phrase]"); if (dp) { deletePhrase(dp.dataset.delPhrase); return; }
   const g = e.target.closest("[data-grade]"); if (g) { gradeWord(g.dataset.grade); return; }
   const dr = e.target.closest("[data-drill]"); if (dr) { startDrill(dr.dataset.drill); return; }
