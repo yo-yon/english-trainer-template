@@ -546,3 +546,15 @@ test("capReviews は復習を上限までに絞り、もう一度 → 期限の�
   assert.equal(S.capReviews(q, cards, 30).deferred, 0);
   assert.equal(S.capReviews(q, cards, 2, 9).queue.length, 1);
 });
+
+test("英語で言うのヒント：頭文字 → 前半、文字以外はそのまま", () => {
+  assert.equal(S.wordHint("in fact", 1), "i_ f___");
+  assert.equal(S.wordHint("in fact", 2), "i_ fa__");
+  assert.equal(S.wordHint("follow-up", 1), "f_____-__");
+  assert.equal(S.wordHint("follow-up", 2), "foll__-__");
+  assert.equal(S.wordHint("a", 2), "a");
+  assert.equal(S.wordHint("don't", 2), "do_'_");
+  assert.equal(S.wordHint("Microsoft 365", 1), "M________ 3__");
+  assert.deepEqual(S.HINT_GRADES[1], ["again", "hard"]);
+  assert.deepEqual(S.HINT_GRADES[2], ["again"]);
+});

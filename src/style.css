@@ -309,3 +309,7 @@ a.btn{text-decoration:none}
 .pb{font-weight:700;margin-right:1px}
 .pb-u{color:var(--stress)}
 .pb-m{color:var(--accent)}
+
+/* 英語で言うのヒント（v0.35.0） */
+.hintline{margin:0;font-size:14px;color:var(--muted)}
+.hintword{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:20px;letter-spacing:.18em;color:var(--ink);font-weight:700;margin-left:6px}
