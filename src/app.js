@@ -2,7 +2,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const S = window.SRS;
-const APP_VERSION = "0.34.0";
+const APP_VERSION = "0.35.0";
 try { document.getElementById("app-ver").textContent = "v" + APP_VERSION; } catch (e) {}
 const SPK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
 const SLOW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="3"/></svg>';
@@ -260,11 +260,11 @@ let wQueue = [], wCur = null, revealed = false, wDone = 0, wHeld = 0, wDefer = 0
    listen   ：文字を見せずに単語の音だけを聞いて、意味を4択
    listen-ex：文字を見せずに例文の音だけを聞いて、例文の意味を4択
    wPick：4択で選んだもの、wRev：声で答える状態 { state: ask|listening|wrong, heard } */
-let wMode = "mc", wChoices = null, wPick = null, wRev = null, wGiveUp = false;
+let wMode = "mc", wChoices = null, wPick = null, wRev = null, wGiveUp = false, wHint = 0; // wHint：「英語で言う」で見たヒントの数（0〜2）
 const isListen = () => wMode === "listen" || wMode === "listen-ex";
 const cueText = () => (wCur ? (wMode === "listen-ex" ? wCur.example : wCur.word) : "");
 function setWordCur(w) {
-  wCur = w || null; revealed = false; wPick = null; wGiveUp = false; wRev = null;
+  wCur = w || null; revealed = false; wPick = null; wGiveUp = false; wRev = null; wHint = 0;
   if (!wCur) return;
   wMode = S.wordMode(data.cards.word[wCur.id], wCur);
   if (wMode === "rev") wRev = { state: "ask", heard: "" };
@@ -319,13 +319,15 @@ function renderStudy() {
     h += `<p class="word-ja">${esc(w.meaning)}</p>
       <div class="ex">${esc(S.cloze(w.word, w.example))}</div><div class="tr">${esc(w.translation)}</div>
       <p class="note" style="margin:0">____ に入る英語を、声に出して言いましょう${w.word.includes(" ") ? `（${w.word.split(" ").length}語）` : ""}。</p>
+      ${wHint ? `<p class="hintline">ヒント：<span class="hintword" aria-label="${esc(S.wordHint(w.word, wHint).replace(/_/g, "?"))}">${esc(S.wordHint(w.word, wHint))}</span></p>` : ""}
       ${wRev.state === "wrong" ? `<p class="note" role="alert" style="margin:0;color:var(--again)">「${esc(wRev.heard)}」と聞こえました。もう一度言うか、答えを見てください。</p>` : ""}
       ${lis ? listenBtn("w-say") : `<button class="btn primary" id="w-say">${MIC}${wRev.state === "wrong" ? "もう一度言う" : "英語で言う"}</button>`}
       ${lis ? `<div class="meter" role="img" aria-label="マイクの音量。縦線を超えれば十分です"><i id="mic-level"></i></div><p class="note" id="mic-label" style="margin:-8px 0 0">マイクを準備しています…</p>` : ""}
-      <div class="row"><button class="btn" id="w-giveup" ${lis ? "disabled" : ""}>分からない（答えを見る）</button><button class="linkbtn" id="w-self" ${lis ? "disabled" : ""}>声を出せないので自分で判定</button></div>
+      <div class="row">${wHint < 2 ? `<button class="btn" id="w-hint" ${lis ? "disabled" : ""}>💡 ${wHint ? "もう少しヒント" : "ヒント"}</button>` : ""}<button class="btn" id="w-giveup" ${lis ? "disabled" : ""}>分からない（答えを見る）</button><button class="linkbtn" id="w-self" ${lis ? "disabled" : ""}>声を出せないので自分で判定</button></div>
     </article>`;
     v.innerHTML = h;
     $("w-say").onclick = () => (lis ? listenStop && listenStop() : wordListen());
+    if ($("w-hint")) $("w-hint").onclick = () => { wHint = Math.min(2, wHint + 1); if (wRev.state === "wrong") wRev.state = "ask"; renderStudy(); };
     $("w-giveup").onclick = () => { wGiveUp = true; revealed = true; renderStudy(); say(w.word, 0.9); };
     $("w-self").onclick = () => { wRev = null; revealed = true; renderStudy(); say(w.word, 0.9); };
     return;
@@ -362,10 +364,12 @@ function renderStudy() {
     }
   } else {
     // 4択で間違えた・分からなかった・声で言えなかった → 「もう一度」だけ
-    const missed = wGiveUp || (wPick && !wPick.ok);
+    // ヒント2つで言えたときも「もう一度」だけ。ヒント1つなら「難しい」まで（何も見ずに言えたときと同じには扱わない）
+    const missed = wGiveUp || (wPick && !wPick.ok) || wHint >= 2;
+    const allowed = S.HINT_GRADES[wHint] || S.HINT_GRADES[0];
     const said = rev && wRev && wRev.state === "ok";
     h += `${wPick ? `<div class="opts">${wChoices.map((c) => `<div class="opt ${c.id === w.id ? "ok" : c.id === wPick.id ? "ng" : ""}" style="font-family:inherit;font-size:15px;cursor:default">${c.id === w.id ? "✓ " : c.id === wPick.id ? "✕ " : ""}${esc(c.meaning)}</div>`).join("")}</div>` : ""}
-      ${said ? `<p class="note" style="margin:0;color:var(--good)">✓ 言えました（「${esc(wRev.heard)}」）</p>` : ""}
+      ${said ? `<p class="note" style="margin:0;color:var(--good)">✓ ${wHint ? `ヒント${wHint}つで` : ""}言えました（「${esc(wRev.heard)}」）</p>` : ""}
       <div class="row between"><div class="ipa">${esc(w.ipa)}</div><button class="fbbtn" data-fb="word" aria-label="この単語の内容を報告">👎 おかしい</button></div>
       <div class="stress" aria-label="強勢: ${esc(w.stress)}">${stressHTML(w.stress)}</div>
       ${w.stressNote ? `<p class="note" style="margin:-8px 0 0">${esc(w.stressNote)}</p>` : ""}
@@ -377,9 +381,9 @@ function renderStudy() {
       </dl>
       ${w.tip ? `<div class="tip"><strong>発音のコツ</strong>${esc(w.tip)}</div>` : ""}
       ${missed
-        ? `<p class="note" style="margin:0">${wGiveUp ? "答えを確かめて、" : "正しい意味を確かめて、"}発音をまねてから次へ進みましょう。少しあとにもう一度出します。</p>
+        ? `<p class="note" style="margin:0">${wGiveUp ? "答えを確かめて、" : wHint >= 2 ? "ヒントを2つ見たので、" : "正しい意味を確かめて、"}発音をまねてから次へ進みましょう。少しあとにもう一度出します。</p>
           <div class="grades" style="grid-template-columns:1fr"><button class="g-again" data-grade="again"><span class="lbl">次へ（もう一度）</span><span class="nx">${fmtNext(S.nextState(s, "again").interval)}</span></button></div>`
-        : `<div class="grades">${[["again", "もう一度"], ["hard", "難しい"], ["good", "覚えた"], ["easy", "簡単"]].map(([g, l]) =>
+        : `${wHint ? `<p class="note" style="margin:0">ヒントを見たので「難しい」までにしています。</p>` : ""}<div class="grades"${allowed.length < 4 ? ` style="grid-template-columns:repeat(${allowed.length},1fr)"` : ""}>${[["again", "もう一度"], ["hard", "難しい"], ["good", "覚えた"], ["easy", "簡単"]].filter(([g]) => allowed.includes(g)).map(([g, l]) =>
           `<button class="g-${g}" data-grade="${g}"><span class="lbl">${l}</span><span class="nx">${fmtNext(S.nextState(s, g).interval)}</span></button>`).join("")}</div>`}
     </article>`;
   }
@@ -414,7 +418,7 @@ function gradeWord(g) {
   const w = wCur; if (!w) return;
   const wasNew = !data.cards.word[w.id];
   if (wasDue(data.cards.word[w.id])) bumpLog("revWordLog"); // 1日の復習の上限に数える
-  noteRetention("word", data.cards.word[w.id], g);
+  noteRetention("word", data.cards.word[w.id], wHint ? "again" : g); // ヒントを見た回は、定着率では「覚えていなかった」として数える
   data.cards.word[w.id] = S.nextState(data.cards.word[w.id], g);
   saveCard("word", w.id);
   if (wasNew) { bumpLog("newLog"); saveSettings(); }

@@ -110,6 +110,21 @@
     return example.replace(re, "____");
   }
 
+  /**
+   * 「英語で言う」のヒント（v0.35.0）。level 1：各語の頭文字だけ、level 2：各語の前半（半分を切り上げ）。
+   * 文字以外（ハイフン・アポストロフィ）はそのまま見せ、隠した文字は _ にする。例：in fact → 1「i_ f___」2「i_ fa__」
+   */
+  function wordHint(word, level) {
+    return String(word || "").trim().split(/\s+/).map((t) => {
+      const letters = (t.match(/[a-z0-9]/gi) || []).length;
+      const keep = level >= 2 ? Math.ceil(letters / 2) : 1;
+      let i = 0;
+      return t.replace(/[a-z0-9]/gi, (c) => (i++ < keep ? c : "_"));
+    }).join(" ");
+  }
+  /** ヒントを使ったときの判定の上限。1つ → 「難しい」まで、2つ → 「もう一度」だけ。定着率には「覚えていなかった」として数える */
+  const HINT_GRADES = { 0: ["again", "hard", "good", "easy"], 1: ["again", "hard"], 2: ["again"] };
+
   /** 4択を作る共通部分。field（meaning・translation）の値を選択肢にする。同じ種類（技術・一般）の単語を優先し、同じ値は重ねない */
   function choicesBy(field, word, words, n, rand) {
     const norm = (m) => String(m || "").replace(/[（(].*?[)）]/g, "").replace(/[\s。、，,.!?！？]/g, "").trim();
@@ -1002,5 +1017,5 @@
     return BADGES.map(([id, name, desc, key, goal]) => { const cur = Math.max(0, +((c || {})[key]) || 0); return { id, name, desc, cur: Math.min(cur, goal), goal, done: cur >= goal }; });
   }
 
-  return { LISTEN_MIN, LISTEN_RATES, LISTEN_WEEKS, LISTEN_TESTS, listenAdd, listenWeeks, listenTestedThisMonth, retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
+  return { wordHint, HINT_GRADES, LISTEN_MIN, LISTEN_RATES, LISTEN_WEEKS, LISTEN_TESTS, listenAdd, listenWeeks, listenTestedThisMonth, retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
 });
