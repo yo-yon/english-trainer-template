@@ -880,6 +880,43 @@
     return h;
   }
 
+  /* ---------- ながら聞き（v0.34.0） ----------
+     アプリの外（ポッドキャストなど）で聞いた時間と、分かった割合の自己評価を残す。
+     settings.listen：{ weeks: { 週の月曜: { min 分, n 回, rs 割合の合計, rn 割合を付けた回数 } }, tests: [{ d, rate, title }], last }
+     週は直近 LISTEN_WEEKS 週、確認（初めて聞く回を字幕なしで）は直近 LISTEN_TESTS 回だけ残す（settings を大きくしないため） */
+  const LISTEN_WEEKS = 12, LISTEN_TESTS = 24;
+  const LISTEN_MIN = [5, 10, 15, 20, 30, 45];
+  const LISTEN_RATES = [[10, "ほぼ分からない"], [30, "3割"], [50, "半分"], [80, "8割以上"]];
+  function listenAdd(listen, e, today) {
+    const l = listen || {};
+    l.weeks = l.weeks || {};
+    const min = Math.max(1, Math.min(180, Math.round(+((e || {}).min) || 0)));
+    const rate = LISTEN_RATES.some(([r]) => r === +e.rate) ? +e.rate : null;
+    const title = String(e.title || "").replace(/\s+/g, " ").trim().slice(0, 60);
+    const wk = weekOf(today);
+    const w = (l.weeks[wk] = l.weeks[wk] || { min: 0, n: 0, rs: 0, rn: 0 });
+    w.min += min; w.n += 1;
+    if (rate != null) { w.rs += rate; w.rn += 1; }
+    for (const k of Object.keys(l.weeks).sort().slice(0, -LISTEN_WEEKS)) delete l.weeks[k];
+    if (e.test && rate != null) l.tests = [{ d: today, rate, title }, ...(l.tests || [])].slice(0, LISTEN_TESTS);
+    l.last = { d: today, min, rate, title };
+    return l;
+  }
+  /** 直近 n 週（古い順）：[{ week, min, n, avg（分かった割合の平均。付けた回がなければ null） }] */
+  function listenWeeks(listen, n, today) {
+    const ws = (listen && listen.weeks) || {};
+    const out = [];
+    for (let i = n - 1; i >= 0; i--) {
+      const wk = addDays(weekOf(today), -7 * i), w = ws[wk] || {};
+      out.push({ week: wk, min: w.min || 0, n: w.n || 0, avg: w.rn ? Math.round(w.rs / w.rn) : null });
+    }
+    return out;
+  }
+  /** 今月、確認（初めて聞く回を字幕なしで）をしたか */
+  function listenTestedThisMonth(listen, today) {
+    return ((listen && listen.tests) || []).some((t) => String(t.d).slice(0, 7) === today.slice(0, 7));
+  }
+
   /* ---------- テンプレートの更新のお知らせ（v0.25.0） ---------- */
   /** "0.24.0" と "0.9.1" を数として比べる（a が新しければ正） */
   function cmpVersion(a, b) {
@@ -938,7 +975,7 @@
       else if (x && (x.w || x.s || x.t)) level = (x.p || 0) >= 50 ? "part" : "low";
       else if (d < first) level = "none";
       else level = "miss";
-      cells.push({ date: d, day: +d.slice(8), inMonth: d.slice(0, 7) === ym, level });
+      cells.push({ date: d, day: +d.slice(8), inMonth: d.slice(0, 7) === ym, level, listen: !!(x && x.l) });
     }
     return cells;
   }
@@ -965,5 +1002,5 @@
     return BADGES.map(([id, name, desc, key, goal]) => { const cur = Math.max(0, +((c || {})[key]) || 0); return { id, name, desc, cur: Math.min(cur, goal), goal, done: cur >= goal }; });
   }
 
-  return { retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
+  return { LISTEN_MIN, LISTEN_RATES, LISTEN_WEEKS, LISTEN_TESTS, listenAdd, listenWeeks, listenTestedThisMonth, retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
 });

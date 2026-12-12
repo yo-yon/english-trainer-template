@@ -289,6 +289,7 @@ a.btn{text-decoration:none}
 .calc.future{background:var(--surface);border:1px solid var(--line)}
 .calc.none{background:transparent}
 .calc.out{opacity:.4}
+.calc.lis::after{content:"";position:absolute;right:3px;top:3px;width:5px;height:5px;border-radius:50%;background:var(--stress)}
 .callegend{display:flex;flex-wrap:wrap;gap:10px;font-size:11px}
 .callegend span{display:flex;align-items:center;gap:4px}
 .callegend i.calc{display:inline-block;width:12px;height:12px;border-radius:3px}
