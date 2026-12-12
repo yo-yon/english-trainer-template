@@ -2,7 +2,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const S = window.SRS;
-const APP_VERSION = "0.33.0";
+const APP_VERSION = "0.34.0";
 try { document.getElementById("app-ver").textContent = "v" + APP_VERSION; } catch (e) {}
 const SPK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
 const SLOW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="3"/></svg>';
@@ -2306,6 +2306,7 @@ document.addEventListener("click", (e) => {
   const lc = e.target.closest("[data-lc]"); if (lc) { listCat = lc.dataset.lc; renderList(); return; }
   const tg = e.target.closest("[data-today-go]"); if (tg) { tab(tg.dataset.todayGo); window.scrollTo(0, 0); return; }
   if (e.target.closest("[data-five]")) { toggleFive(); return; }
+  const lsb = e.target.closest("[data-ls]"); if (lsb) { listenClick(lsb); return; }
   const cn = e.target.closest("[data-cal]"); if (cn) { calOffset = Math.max(-1, Math.min(0, calOffset + +cn.dataset.cal)); renderToday(); return; }
   const fb = e.target.closest("[data-fb]"); if (fb) { openFeedbackFor(fb.dataset.fb); return; }
   const m = e.target.closest("[data-mode]"); if (m) { startQuiz(m.dataset.mode); return; }
@@ -2409,8 +2410,8 @@ function calendarHTML(h, today, sc) {
       </div>
       <span class="note">${doneN}日${restN ? `・お休み券${restN}回` : ""}</span>
     </div>
-    <div class="calgrid">${"月火水木金土日".split("").map((x) => `<span class="note calh">${x}</span>`).join("")}${cells.map((c) => `<span class="calc ${c.level}${c.inMonth ? "" : " out"}" title="${c.date} ${TXT[c.level]}">${c.day}<span class="sr">${TXT[c.level]}</span></span>`).join("")}</div>
-    <div class="callegend note"><span><i class="calc low"></i>少し</span><span><i class="calc part"></i>半分以上</span><span><i class="calc done"></i>1日分</span><span><i class="calc rest"></i>お休み券</span></div>
+    <div class="calgrid">${"月火水木金土日".split("").map((x) => `<span class="note calh">${x}</span>`).join("")}${cells.map((c) => `<span class="calc ${c.level}${c.inMonth ? "" : " out"}${c.listen ? " lis" : ""}" title="${c.date} ${TXT[c.level]}${c.listen ? "・ながら聞き" : ""}">${c.day}<span class="sr">${TXT[c.level]}${c.listen ? "・ながら聞き" : ""}</span></span>`).join("")}</div>
+    <div class="callegend note"><span><i class="calc low"></i>少し</span><span><i class="calc part"></i>半分以上</span><span><i class="calc done"></i>1日分</span><span><i class="calc rest"></i>お休み券</span><span><i class="calc lis"></i>ながら聞き</span></div>
   </article>`;
 }
 function retentionTrendHTML(today) {
@@ -2464,6 +2465,58 @@ function weekDotsHTML(week) {
     const txt = { done: "済み", rest: "お休み券", miss: "休み", today: "まだ", none: "記録前" }[x.state];
     return `<div class="wkd"><span class="dot ${x.state}" title="${x.date} ${txt}"><span class="sr">${x.date} ${txt}</span>${x.state === "rest" ? "休" : ""}</span><span class="note">${lbl}</span></div>`;
   }).join("")}</div>`;
+}
+/* ---------- ながら聞き（v0.34.0） ----------
+   アプリの外（ポッドキャストなど）で聞いた時間と、分かった割合を自分で記録する。番組の一覧・再生・書き起こしはアプリに入れない。
+   記録は settings.listen（週ごとの合計と、月1回の確認）と、その日の habit.days[日].l（分。カレンダーの印）。今日のリングには数えない。費用なし */
+let lsForm = null; // 記録の入力中：{ min, rate, title, test }
+const listenSt = () => (st().listen = st().listen || {});
+function listenClick(b) {
+  const k = b.dataset.ls;
+  if (k === "open") { const last = listenSt().last || {}; lsForm = { min: last.min || 15, rate: null, title: last.title || "", test: false }; }
+  else if (k === "cancel") lsForm = null;
+  else if (!lsForm) return;
+  else if (k === "min") lsForm.min = +b.dataset.v;
+  else if (k === "rate") lsForm.rate = +b.dataset.v;
+  else if (k === "test") lsForm.test = !lsForm.test;
+  else if (k === "save") {
+    const t = $("ls-title"); lsForm.title = t ? t.value : lsForm.title;
+    if (lsForm.test && lsForm.rate == null) { showBanner("確認として記録するときは、分かった割合も選んでください。"); return; }
+    const today = S.ymd();
+    S.listenAdd(listenSt(), lsForm, today);
+    const d = habitDay(); d.l = (d.l || 0) + Math.max(1, Math.min(180, lsForm.min));
+    lsForm = null;
+    saveSettings();
+    showBanner("聞いた時間を記録しました。");
+  }
+  if (k !== "save") { const t = $("ls-title"); if (t && lsForm) lsForm.title = t.value; }
+  renderToday();
+}
+function listenCardHTML(today) {
+  const l = st().listen || {};
+  const ws = S.listenWeeks(l, 4, today), cur = ws[ws.length - 1];
+  const RATE = Object.fromEntries(S.LISTEN_RATES);
+  const tested = S.listenTestedThisMonth(l, today);
+  const form = lsForm ? `<div style="display:flex;flex-direction:column;gap:8px">
+      <span class="note">聞いた時間</span>
+      <div class="seg" role="group">${S.LISTEN_MIN.map((m) => `<button data-ls="min" data-v="${m}" aria-pressed="${lsForm.min === m}">${m}分</button>`).join("")}</div>
+      <span class="note">分かった割合（だいたいで）</span>
+      <div class="seg" role="group">${S.LISTEN_RATES.map(([r, t]) => `<button data-ls="rate" data-v="${r}" aria-pressed="${lsForm.rate === r}">${t}</button>`).join("")}</div>
+      <input id="ls-title" class="textin" maxlength="60" placeholder="番組・回（任意）例：6 Minute English" value="${esc(lsForm.title)}">
+      <label style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" data-ls="test" style="margin-top:3px" ${lsForm.test ? "checked" : ""}><span class="note">初めて聞く回を、字幕なしで聞いた（月1回の確認として残す）</span></label>
+      <div class="row"><button class="btn primary" data-ls="save">記録する</button><button class="btn" data-ls="cancel">やめる</button></div>
+    </div>` : `<button class="btn" data-ls="open">🎧 聞いたら記録する</button>`;
+  const maxMin = Math.max(140, ...ws.map((w) => w.min));
+  const rows = ws.map((w) => `<div class="trend"><span class="note">${+w.week.slice(5, 7)}/${+w.week.slice(8)}〜</span><div class="bar"><i style="width:${Math.round((w.min / maxMin) * 100)}%"></i></div><b>${w.min}分</b></div>`).join("");
+  const tests = (l.tests || []).slice(0, 6);
+  return `<article class="card listen" style="gap:8px">
+    <div class="row between"><b>🎧 ながら聞き</b><span class="note">今週 ${cur.min}分${cur.n ? `（${cur.n}回${cur.avg != null ? `・平均 ${RATE[cur.avg] || cur.avg + "%"}` : ""}）` : ""}</span></div>
+    <p class="note" style="margin:0">ポッドキャストなど、アプリの外で聞いた分を記録します。今日のリングには数えません。</p>
+    ${form}
+    ${rows}
+    <div><b style="font-size:14px">月1回の確認</b><span class="note" style="display:block">初めて聞く回を字幕なしで聞いて、分かった割合を残します。${tested ? "今月は記録済みです。" : "今月はまだです。"}</span></div>
+    ${tests.length ? tests.map((t) => `<p class="note" style="margin:0">${t.d.slice(5).replace("-", "/")}　<b>${esc(RATE[t.rate] || t.rate + "%")}</b>${t.title ? `　${esc(t.title)}` : ""}</p>`).join("") : ""}
+  </article>`;
 }
 function renderToday() {
   const v = $("view-today");
@@ -2526,6 +2579,7 @@ function renderToday() {
         <div class="grow"><label for="five-sw"><b>5分だけモード</b></label><span class="note" style="display:block">忙しい日は、単語・シャドーイング・会話のどれか1つを終えれば1日分にします（今日だけ）</span></div>
         <button id="five-sw" class="switch" role="switch" aria-checked="${five}" data-five><span></span></button>
       </article>
+      ${listenCardHTML(today)}
       <div class="statrow">
         <div class="card mini"><span class="note">定着率（今週）</span><b>${ret.total.rate == null ? "—" : ret.total.rate + "%"}</b></div>
         <div class="card mini"><span class="note">今週の学習日</span><b>${daysThisWeek}日</b></div>
