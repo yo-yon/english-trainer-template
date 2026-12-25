@@ -233,6 +233,25 @@
     return "again";
   }
 
+  /* ---------- 「通じた」と「きれい」を分ける（v0.37.0） ---------- */
+  /** 通じたか：言い落としがなく、崩れた単語（60点未満か Mispronunciation。採点の厳しさによらない）がない。4語以上の文なら1語までは可 */
+  function understood(r) {
+    const ws = ((r && r.words) || []).filter((w) => w.err !== "Insertion");
+    if (!ws.length || ws.some((w) => w.err === "Omission")) return false;
+    const ng = ws.filter((w) => wordClass(w, "standard") === "ng").length;
+    return ng === 0 || (ng === 1 && ws.length >= 4);
+  }
+  const GRADUATE_AT = 10;
+  /** これまでに録音した回数。数え始める前（v0.36.0 まで）のカードは、答えた回数（少なめの見積もり）で代用する */
+  const practiceCount = (card) => (card ? card.tries ?? (card.lapses || 0) + (card.reps || 0) : 0);
+  /** 卒業：10回以上練習していて「通じた」文は、「もう一度」にせず「難しい」として次の復習へ進める */
+  const graduate = (g, ok, tries) => (g === "again" && ok && tries >= GRADUATE_AT ? "hard" : g);
+  /** 会話で通じた回数。判定の付いた自分の発言だけを数える */
+  function talkUnderstood(history) {
+    const mine = (history || []).filter((t) => t.who === "me" && typeof t.understood === "boolean");
+    return { total: mine.length, ok: mine.filter((t) => t.understood).length, missed: mine.filter((t) => !t.understood).map((t) => t.text) };
+  }
+
   /**
    * 音ごとの改善のコツ（日本語話者がつまずきやすい音を中心に）。キーは Azure が返す IPA（en-US）。
    * 無い音は DEFAULT_TIP を使う。
@@ -1017,5 +1036,5 @@
     return BADGES.map(([id, name, desc, key, goal]) => { const cur = Math.max(0, +((c || {})[key]) || 0); return { id, name, desc, cur: Math.min(cur, goal), goal, done: cur >= goal }; });
   }
 
-  return { wordHint, HINT_GRADES, LISTEN_MIN, LISTEN_RATES, LISTEN_WEEKS, LISTEN_TESTS, listenAdd, listenWeeks, listenTestedThisMonth, retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
+  return { wordHint, HINT_GRADES, LISTEN_MIN, LISTEN_RATES, LISTEN_WEEKS, LISTEN_TESTS, listenAdd, listenWeeks, listenTestedThisMonth, retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, understood, GRADUATE_AT, practiceCount, graduate, talkUnderstood, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
 });

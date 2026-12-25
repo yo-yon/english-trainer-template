@@ -2,7 +2,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const S = window.SRS;
-const APP_VERSION = "0.35.0";
+const APP_VERSION = "0.37.1";
 try { document.getElementById("app-ver").textContent = "v" + APP_VERSION; } catch (e) {}
 const SPK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
 const SLOW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="3"/></svg>';
@@ -433,6 +433,15 @@ function gradeWord(g) {
 
 /* ================= シャドーイング＋発音評価 ================= */
 let sBestNg = 0;
+let sTries = 0, sUnderstood = false; // この文で今回録音した回数と、1回でも「通じた」か（v0.37.0）
+let sDetail = false;                 // 点数と改善点を開いているか（次の文でも保つ）
+function resetBest() { sBest = null; sBestNg = 0; sTries = 0; sUnderstood = false; }
+// 今回の結果での復習の評価。フレーズ帳で「言えなかった」ときは、卒業も含めて「もう一度」のまま
+function sentenceGrade(s) {
+  const raw = recallOf(s) === "ng" ? "again" : S.gradeFromScore(sBest, sBestNg, st().strictness);
+  const tries = S.practiceCount(data.cards.sentence[s.id]) + sTries;
+  return { raw, tries, g: recallOf(s) === "ng" ? raw : S.graduate(raw, sUnderstood, tries) };
+}
 const sRetried = new Set(), wRetried = new Set(); // 今日その場で出し直した文・単語
 const sExtra = new Set(); // 苦手な音の練習でシャドーイングに足した文
 /* フレーズ帳の文は、先に日本語（または直す前の言い方）から英語を思い出してもらう（検索練習）。
@@ -463,7 +472,7 @@ function buildSentenceQueue() {
   const rest = q.filter((x) => !isNewPhrase(x));
   const dueCount = rest.filter((x) => data.cards.sentence[x.id]).length;
   sQueue = [...rest.slice(0, dueCount), ...q.filter(isNewPhrase), ...rest.slice(dueCount)];
-  sCur = sQueue.shift() || null; sBest = null; sBestNg = 0; sResult = null; openWord = -1;
+  sCur = sQueue.shift() || null; resetBest(); sResult = null; openWord = -1;
 }
 let tokenCache = null;
 async function speechToken() {
@@ -506,11 +515,18 @@ function renderShadow() {
   if (r) {
     const fb = S.pronFeedback(r, st().strictness);
     const MARK = { ok: "✓", mid: "△", ng: "✕", omit: "✕", ins: "" };
-    h += `<div class="verdict ${fb.verdict.level}" role="status">
+    const und = S.understood(r), sg = sentenceGrade(s);
+    h += `<div class="verdict ${und ? "ok" : "mid"}" role="status">
+        <b>${und ? "✓ 通じた" : "もう少し"}</b>
+        <span>${und ? "多少の崩れがあっても、意味は伝わる発音です。" : "聞き取りにくい単語があります。お手本をゆっくり聞いて、もう一度話してみましょう。"}</span>
+        ${sg.g !== sg.raw ? `<span>🎓 ${sg.tries}回練習して通じるようになったので、「もう一度」にせず次の復習へ進みます。</span>` : ""}
+      </div>
+      ${myRecHTML(s.text)}
+      <details id="s-detail" class="s-detail" ${sDetail || drill ? "open" : ""}><summary>点数と改善点を見る</summary><div class="s-detail-body">
+      <div class="verdict ${fb.verdict.level}">
         <b>${fb.verdict.level === "ok" ? "✓" : fb.verdict.level === "mid" ? "△" : "✕"} ${esc(fb.verdict.en)}（${esc(fb.verdict.ja)}）</b>
         <span>${esc(fb.verdict.msg)}</span>
       </div>
-      ${myRecHTML(s.text)}
       <div class="scores">
         <div class="sc main"><div class="v">${r.judge}</div><div class="k">判定点</div></div>
         <div class="sc"><div class="v">${r.acc}</div><div class="k">正確さ</div></div>
@@ -532,7 +548,8 @@ function renderShadow() {
         <div class="phon">${r.words[openWord].ph.map(([p, a]) => `<span style="border-color:${a < 60 ? "var(--again)" : a < 80 ? "var(--hard)" : "var(--good)"}">${esc(p)} ${a}</span>`).join("") || '<span class="note">音素データなし</span>'}</div>
         <div class="row" style="margin-top:6px"><button class="btn" data-say="${esc(r.words[openWord].w)}" data-rate="0.6">${SLOW}この単語をゆっくり</button>${r.words[openWord].err !== "Insertion" ? `<button class="btn" data-drill="${esc(r.words[openWord].w)}" ${recording ? "disabled" : ""}>${MIC}この単語を練習</button>` : ""}</div></div>` : `<p class="note" style="margin:0">単語をタップすると、音ごとの点数が見られます。</p>`}
       ${r.recognized ? `<p class="note" style="margin:0">聞き取られた文：${esc(r.recognized)}</p>` : ""}
-      <button class="btn primary" id="next-sent">次の文へ（今回の最高 ${sBest}点で記録）</button>`;
+      </div></details>
+      <button class="btn primary" id="next-sent">次の文へ${sDetail ? `（今回の最高 ${sBest}点で記録）` : ""}</button>`;
   } else {
     h += `<p class="note" style="margin:0">お手本を聞いて、すぐ後に同じリズムで話してみましょう。1文30秒以内です。</p>`;
   }
@@ -544,6 +561,7 @@ function renderShadow() {
   bindOutputSelect("out-sel-shadow", renderShadow);
   bindGainSelect("gain-sel-shadow", renderShadow);
   if ($("next-sent")) $("next-sent").onclick = nextSentence;
+  if ($("s-detail")) $("s-detail").querySelector("summary").onclick = (e) => { e.preventDefault(); if (recording) return; sDetail = !$("s-detail").open; if (!sDetail) drill = null; renderShadow(); };
   if ($("drill-rec")) $("drill-rec").onclick = () => (drillRec ? stopRec && stopRec() : drillRecord());
   if ($("drill-close")) $("drill-close").onclick = () => { drill = null; renderShadow(); };
   if ($("rec-play")) $("rec-play").onclick = playRecDiag;
@@ -1044,6 +1062,7 @@ async function startAssessment() {
   if (r && sCur === target) {
     const j = S.judgeScore(r, st().strictness);
     r.judge = j.score; r.ngCount = j.ng;
+    sTries++; sUnderstood = sUnderstood || S.understood(r);
     sResult = r; drill = null; openWord = r.words.findIndex((w) => S.wordClass(w, st().strictness) === "ng");
     // 「今回の最高」は判定点で比べる。同点なら要練習の単語が少ない方
     if (sBest == null || r.judge > sBest || (r.judge === sBest && r.ngCount < sBestNg)) { sBest = r.judge; sBestNg = r.ngCount; }
@@ -1059,12 +1078,14 @@ function nextSentence() {
     const prev = data.cards.sentence[s.id];
     const wasNew = !prev;
     // フレーズ帳で「言えなかった」ときは、発音の点にかかわらず「もう一度」（明日また思い出す）
-    const g = recallOf(s) === "ng" ? "again" : S.gradeFromScore(sBest, sBestNg, st().strictness);
+    // 10回以上練習して「通じた」文は、「もう一度」にしない（卒業。v0.37.0）
+    const { g, raw, tries } = sentenceGrade(s);
     // 苦手な音の練習で足した文（復習の時期がまだ来ていない）は、予定を進めない。最高点は記録し、「もう一度」なら明日に前倒し
     const extra = sExtra.has(s.id) && prev && prev.due > Date.now();
-    if (!extra) noteRetention("sentence", prev, g);
+    if (!extra) noteRetention("sentence", prev, raw); // 定着率は卒業を入れず、点数どおりに数える
     if (!extra && wasDue(prev)) bumpLog("revSentLog"); // 1日の復習の上限に数える
     const next = extra ? (g === "again" ? S.applyTalkUse(prev, false) : { ...prev }) : S.nextState(prev, g);
+    next.tries = tries;
     next.best = Math.max(prev && prev.best != null ? prev.best : 0, sBest);
     data.cards.sentence[s.id] = next;
     saveCard("sentence", s.id);
@@ -1073,7 +1094,7 @@ function nextSentence() {
     if (g === "again" && !sRetried.has(s.id)) { sRetried.add(s.id); sQueue.splice(Math.min(3, sQueue.length), 0, s); }
     sDone++;
   }
-  sCur = sQueue.shift() || null; sBest = null; sBestNg = 0; sResult = null; openWord = -1;
+  sCur = sQueue.shift() || null; resetBest(); sResult = null; openWord = -1;
   sRecall = { id: null, state: "ask" }; // 出し直しのときも、もう一度思い出すところから
   if (graded) habitTick("s");
   renderShadow();
@@ -1183,10 +1204,18 @@ function toolsReviewHTML() {
     ? `<div class="row" style="margin-top:4px">${used.map((t) => `<span class="chip used">✓ ${esc(t.en)}</span>`).join("")}</div>`
     : `<p class="note" style="margin:4px 0 0">今回は使いませんでした。会話の画面の「🧰 聞き返し・つなぎの表現」から1つ選んで、次の会話で使ってみましょう。</p>`}${ch}</div>`;
 }
+/* 振り返りの一番上：何回通じたか（指摘より先に見せる。v0.37.0） */
+function understoodHTML() {
+  const u = S.talkUnderstood(talk.history);
+  if (!u.total) return "";
+  return `<div class="verdict ${u.ok * 2 >= u.total ? "ok" : "mid"}" role="status"><b>${u.total}回中${u.ok}回、通じました</b>
+    ${u.missed.length ? `<span>伝わりにくかった発言：${u.missed.slice(0, 3).map((x) => `「${esc(x)}」`).join("")}</span>` : `<span>すべて相手に伝わりました。</span>`}</div>`;
+}
 function renderTalkReview(v) {
   const r = talk.review, sc = talk.scene;
   v.innerHTML = `<article class="card talk">
     <div class="row between"><span class="chip">${esc(sc.emoji || "")} ${esc(sc.title)}・振り返り</span>${r.goal_reached ? '<span class="chip">🎉 目的達成</span>' : ""}</div>
+    ${understoodHTML()}
     ${r.summary_ja ? `<p style="margin:0">${esc(r.summary_ja)}</p>` : ""}
     ${(r.targets || []).length ? `<div><b class="note">使ってみたい表現</b><div class="row" style="margin-top:4px">${r.targets.map((t) => `<span class="chip ${(r.targets_used || []).includes(t) ? "used" : ""}">${(r.targets_used || []).includes(t) ? "✓" : "–"} ${esc(t)}</span>`).join("")}</div>
       ${(r.wordUpdates || []).length ? `<p class="note" style="margin:6px 0 0">単語帳に反映：${r.wordUpdates.map((u) => `${esc(u.word)} → ${u.used ? "使えたので次回を " + u.when + " に" : "次回を " + u.when + " に前倒し"}`).join("、")}</p>` : ""}</div>` : ""}
@@ -1339,6 +1368,7 @@ async function talkListen() {
     const challenge = myTalkTurns() === talk.challengeAt;
     const r = await talkApi({ action: "turn", ...(challenge ? { challenge: true } : {}) });
     if (!talk) return;
+    if (typeof r.understood === "boolean") talk.history[talk.history.length - 1].understood = r.understood; // 通じたか（振り返りで数える）
     talk.history.push({ who: "ai", text: r.reply, ja: r.reply_ja || "", shown: false, help: r.help_ja || "", ...(challenge ? { challenge: true } : {}) });
     talk.hint = null; // 発言が相手に届いたら、使ったヒントは片付ける
     talk.goalReached = talk.goalReached || !!r.goal_reached;
@@ -1447,7 +1477,7 @@ async function deletePhrase(id) {
     data.phrases = data.phrases.filter((x) => x.id !== id);
     data.sentences = data.sentences.filter((x) => x.id !== id);
     sQueue = sQueue.filter((x) => x.id !== id);
-    if (sCur && sCur.id === id) { sCur = sQueue.shift() || null; sResult = null; sBest = null; }
+    if (sCur && sCur.id === id) { sCur = sQueue.shift() || null; sResult = null; resetBest(); }
     delete data.cards.sentence[id];
   } catch (e) { showBanner("削除できませんでした。もう一度試してください。"); }
   renderTalk(); counts();
@@ -1732,7 +1762,7 @@ function practiceSound(x) {
   const rest = sQueue.filter((y) => !ids.has(y.id));
   if (sCur && !ids.has(sCur.id) && !sResult) rest.unshift(sCur); // 練習中でなければ、今の文は後ろに回す
   sQueue = [...pick, ...rest];
-  if (!sCur || !sResult) { sCur = sQueue.shift(); sBest = null; sBestNg = 0; openWord = -1; }
+  if (!sCur || !sResult) { sCur = sQueue.shift(); resetBest(); openWord = -1; }
   showBanner(`苦手な音 /${x.ph}/ を含む文を ${pick.length} 文、今日のシャドーイングの先頭に入れました。`);
   tab("shadow");
 }

@@ -313,3 +313,7 @@ a.btn{text-decoration:none}
 /* 英語で言うのヒント（v0.35.0） */
 .hintline{margin:0;font-size:14px;color:var(--muted)}
 .hintword{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:20px;letter-spacing:.18em;color:var(--ink);font-weight:700;margin-left:6px}
+
+/* シャドーイングの「点数と改善点」（v0.37.0） */
+.s-detail>summary{cursor:pointer;padding:8px 0;font-size:14px}
+.s-detail-body{display:flex;flex-direction:column;gap:14px;margin-top:6px}

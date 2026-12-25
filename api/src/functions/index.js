@@ -94,6 +94,7 @@ app.http("card", {
         lapses: Number(b.lapses) || 0,
         due: Number(b.due) || 0,
         best: b.best != null ? Number(b.best) : undefined,
+        tries: Number(b.tries) > 0 ? Math.floor(Number(b.tries)) : undefined, // 文を録音して評価した回数（卒業の判定に使う。v0.37.0）
         first: /^\d{4}-\d{2}-\d{2}$/.test(b.first || "") ? b.first : undefined, // 初めて答えた日
       };
       await upsert(pk, safeKey(request.params.id), card);
