@@ -42,6 +42,8 @@ test("相手役：言い直しで返す指示と、通じたかの判定", () =>
   const p = R.prepare({ action: "turn", scene, history: h }).messages[0].content;
   assert.match(p, /you went there yesterday/);
   assert.match(p, /at most one error per reply/);
+  assert.match(p, /do not pretend to understand/);
+  assert.match(p, /set understood to false/);
   assert.match(p, /"understood": true/);
   assert.equal(R.cleanTurn({ reply: "OK", understood: false }, h).understood, false);
   assert.equal(R.cleanTurn({ reply: "OK", understood: true, help_ja: "ヒント" }, h).understood, true);
