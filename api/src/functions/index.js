@@ -5,6 +5,7 @@ const roleplay = require("../roleplay");
 const phrase = require("../phrase");
 const compose = require("../compose");
 const pack = require("../pack");
+const story = require("../story");
 
 const KINDS = { word: "card-word", sentence: "card-sentence", compose: "card-compose", dict: "card-dict" };
 
@@ -51,7 +52,7 @@ app.http("state", {
     const denied = requireOwner(request);
     if (denied) return denied;
     try {
-      const [words, sentences, wordCards, sentenceCards, settings, phrases, composeCards, dictCards, packScenes, content] = await Promise.all([
+      const [words, sentences, wordCards, sentenceCards, settings, phrases, composeCards, dictCards, packScenes, content, stories] = await Promise.all([
         listPartition("word"),
         listPartition("sentence"),
         listPartition("card-word"),
@@ -62,11 +63,12 @@ app.http("state", {
         listPartition("card-dict"),
         listPartition("scene"),
         getOne("settings", "content"),
+        listPartition("story"),
       ]);
       const toMap = (arr) => Object.fromEntries(arr.map(({ id, ...s }) => [id, s]));
       return {
         jsonBody: { words, sentences, phrases, cards: { word: toMap(wordCards), sentence: toMap(sentenceCards), compose: toMap(composeCards), dict: toMap(dictCards) }, settings: settings || {}, hub: { enabled: share.hubEnabled() },
-          scenes: packScenes, content: { enabled: !!feedUrl(), lastCheck: (content && content.lastCheck) || null, packs: (content && content.imported) || [], last: (content && content.last) || null } },
+          scenes: packScenes, stories, storyTopics: story.TOPICS, content: { enabled: !!feedUrl(), lastCheck: (content && content.lastCheck) || null, packs: (content && content.imported) || [], last: (content && content.last) || null } },
         headers: { "Cache-Control": "no-store" },
       };
     } catch (e) {
@@ -94,6 +96,7 @@ app.http("card", {
         lapses: Number(b.lapses) || 0,
         due: Number(b.due) || 0,
         best: b.best != null ? Number(b.best) : undefined,
+        tries: Number(b.tries) > 0 ? Math.floor(Number(b.tries)) : undefined, // 文を録音して評価した回数（卒業の判定に使う。v0.37.0）
         first: /^\d{4}-\d{2}-\d{2}$/.test(b.first || "") ? b.first : undefined, // 初めて答えた日
       };
       await upsert(pk, safeKey(request.params.id), card);
@@ -343,6 +346,58 @@ app.http("composeJudge", {
   },
 });
 
+/* ---------- 持ちネタ（Phase 2e、v0.33.0） ----------
+   action：memo（メモだけ保存）／script（メモから台本を作る）／check（台本なしで話した内容を台本と比べる）
+   記録は Table のパーティション story（RowKey は話題の ID）。話した英文そのものは保存せず、長さ・判定と最後の指摘だけ残す。
+   AI を呼ぶ回数は1日 STORY_DAILY_LIMIT 回まで（既定 20） */
+app.http("story", {
+  route: "story",
+  methods: ["POST"],
+  authLevel: "anonymous",
+  handler: async (request, context) => {
+    const denied = requireOwner(request);
+    if (denied) return denied;
+    try {
+      let b;
+      try { b = await request.json(); } catch { return bad("body"); }
+      if (JSON.stringify(b || {}).length > 10000) return bad("too_large");
+      const topic = story.topicOf(b && b.topic);
+      if (!topic) return bad("topic");
+      const saved = (await getOne("story", topic.id)) || {};
+      const p = story.prepare(b, saved);
+      if (p.error) return bad(p.error);
+      if (b.action === "memo") {
+        const next = { ...saved, memo: p.memo };
+        await upsert("story", topic.id, next);
+        return { jsonBody: { item: { id: topic.id, ...next } } };
+      }
+      const limit = Number(process.env.STORY_DAILY_LIMIT) || 20;
+      const uk = roleplay.usageKey().replace("roleplay-", "story-");
+      const used = (await getOne("usage", uk)) || { count: 0 };
+      if (used.count >= limit) return { status: 429, jsonBody: { error: "daily_limit", limit } };
+      await upsert("usage", uk, { count: used.count + 1 });
+      const out = await callLLM(p.messages, p.maxTokens);
+      const now = new Date().toISOString();
+      if (b.action === "script") {
+        const sc = story.cleanScript(out);
+        if (!sc) return { status: 502, jsonBody: { error: "no_script" } };
+        const next = { ...saved, memo: p.memo, script: sc.sentences, keys: sc.keys, made: now };
+        await upsert("story", topic.id, next);
+        return { jsonBody: { item: { id: topic.id, ...next } }, headers: { "Cache-Control": "no-store" } };
+      }
+      const r = story.cleanCheck(out);
+      const words = p.spoken.split(/\s+/).filter(Boolean).length;
+      const last = { at: now, seconds: p.seconds, words, wpm: story.wpm(words, p.seconds), ...r };
+      const next = { ...saved, last, tries: story.addTry(saved, last) };
+      await upsert("story", topic.id, next);
+      return { jsonBody: { item: { id: topic.id, ...next }, result: last }, headers: { "Cache-Control": "no-store" } };
+    } catch (e) {
+      if (e.code === "no_llm") return { status: 503, jsonBody: { error: "no_llm" } };
+      return fail(context, e);
+    }
+  },
+});
+
 /* ---------- フレーズ帳（Phase 2b） ----------
    POST：保存（同じ表現があればそれを返す）／DELETE：削除（復習状態も消す）
    PATCH phrase/{id} {action:"translate"}：訳のない表現に AI で日本語訳を付けて保存する（1件につき1回だけ。
@@ -360,9 +415,18 @@ app.http("phrase", {
         if (!/^p[a-z0-9]{4,20}$/.test(id)) return bad("id");
         let b;
         try { b = await request.json(); } catch { return bad("body"); }
-        if (!b || b.action !== "translate") return bad("action");
+        if (!b || (b.action !== "translate" && b.action !== "edit")) return bad("action");
         const item = await getOne("phrase", id);
         if (!item) return { status: 404, jsonBody: { error: "not_found" } };
+        if (b.action === "edit") {
+          // 英文・訳を直す（v0.36.0）。練習の記録（card-sentence）はそのまま残す。AI は呼ばない
+          const r = phrase.editPhrase(item, b);
+          if (r.error) return bad(r.error);
+          const dup = phrase.findDuplicate((await listPartition("phrase")).filter((p) => p.id !== id), r.item.text);
+          if (dup) return { status: 409, jsonBody: { error: "duplicate", item: dup } };
+          await upsert("phrase", id, r.item);
+          return { jsonBody: { item: r.item }, headers: { "Cache-Control": "no-store" } };
+        }
         if (item.ja) return { jsonBody: { item } }; // すでに訳があれば AI を呼ばない
         const limit = Number(process.env.TRANSLATE_DAILY_LIMIT) || 100;
         const uk = roleplay.usageKey().replace("roleplay-", "translate-");

@@ -43,6 +43,18 @@ const CHALLENGE =
   "For this reply only: naturally use one less common word, idiom, or phrasal verb that a B1 learner may not know (still at most 30 words), " +
   "so the learner gets a chance to ask what you mean. Do not explain it unless the learner asks.\n";
 
+/** 言い直しで返す（v0.37.0）：誤りを指摘せず、正しい形を返事に自然に混ぜる。「外国語の親」の役割 */
+const RECAST =
+  "- Never point out or explain the learner's mistakes. Instead, if the last message has a clear grammar or word-choice error, naturally reuse the learner's idea in the correct form inside your reply " +
+  '(e.g. Learner: "I go there yesterday." You: "Oh, you went there yesterday! How was it?"). ' +
+  "Do this for at most one error per reply, choosing the one that affects meaning most. If there is no clear error, or it may be a speech recognition error, just reply normally without repeating what the learner said.\n";
+
+/** 意味が通らないとき（v0.37.1）：分かったふりをせず、相手役のまま短く聞き返す */
+const NOT_UNDERSTOOD =
+  "- If the learner's last message does not make sense in this conversation and you could only guess what they mean, do not pretend to understand, do not guess, and do not move on to a new topic. " +
+  'Stay in character, briefly ask what they mean (e.g. "Sorry, I didn\'t quite get that. What do you mean?"), and set understood to false. ' +
+  "Small mistakes, or an obvious speech recognition error whose meaning is still clear, do not count.\n";
+
 /** 会話の続き（相手役の返事）を作るメッセージ。challenge：聞き返しのきっかけを作る返事にする */
 function turnMessages(scene, history, challenge = false) {
   return [
@@ -58,13 +70,15 @@ function turnMessages(scene, history, challenge = false) {
         "- Stay in character. Never say you are an AI and never switch to Japanese in the reply.\n" +
         "- Reply in 1 or 2 short, natural spoken sentences (at most 30 words) with simple, common vocabulary.\n" +
         "- Keep the conversation going toward the learner's goal, usually by asking one follow-up question.\n" +
-        "- Do not correct the learner's grammar during the conversation.\n" +
+        RECAST +
+        NOT_UNDERSTOOD +
         "- If the learner asks you to repeat, slow down, or explain a word, do it kindly with simpler words first, then continue the conversation.\n" +
         (challenge ? CHALLENGE : "") +
         "- If the learner's last message is hard to understand or they seem stuck, set help_ja to a short hint in Japanese (at most 60 characters) about what they could say next. Otherwise set help_ja to null.\n" +
+        "- Set understood to true if you could get the meaning of the learner's last message, even with mistakes. Set it to false when you had to ask what they mean or could only guess.\n" +
         "- Set goal_reached to true only when the learner has clearly achieved the goal.\n" +
         "- Set reply_ja to a natural Japanese translation of your reply (shown only when the learner asks for it).\n" +
-        'Return only JSON: {"reply": "...", "reply_ja": "...", "help_ja": null, "goal_reached": false}',
+        'Return only JSON: {"reply": "...", "reply_ja": "...", "help_ja": null, "understood": true, "goal_reached": false}',
     },
     { role: "user", content: `Conversation so far:\n${transcript(history)}\n\nRespond as the Partner to the Learner's last message.` },
   ];
@@ -115,7 +129,10 @@ function cleanTurn(o, history) {
   const done = myTurns(history) >= MAX_TURNS;
   // 訳は返事があるときだけ（返事が無いときの代わりの文には訳を付けない）
   const ja = reply ? clip(o && o.reply_ja, 200) || null : null;
-  return { reply: reply || "Sorry, could you say that again?", reply_ja: ja, help_ja: help, goal_reached: !!(o && o.goal_reached), end: done };
+  return { reply: reply || "Sorry, could you say that again?", reply_ja: ja, help_ja: help,
+    // 通じたか（v0.37.0）。AI が返し忘れたときは、ヒントが出ていなければ通じたとみなす。返事が空なら数えない（null）
+    understood: !reply ? null : o && typeof o.understood === "boolean" ? o.understood : !help,
+    goal_reached: !!(o && o.goal_reached), end: done };
 }
 function cleanReview(o) {
   const arr = (x, n) => (Array.isArray(x) ? x.slice(0, n) : []);

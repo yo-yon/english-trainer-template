@@ -2,7 +2,8 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const S = window.SRS;
-const APP_VERSION = "0.35.0";
+const M = window.MOUTH; // お手本の口の動き（src/mouth.js）
+const APP_VERSION = "0.44.0";
 try { document.getElementById("app-ver").textContent = "v" + APP_VERSION; } catch (e) {}
 const SPK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><path d="M16 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/></svg>';
 const SLOW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="3"/></svg>';
@@ -85,6 +86,7 @@ function unlockAudio() {
   }
 }
 function stopAudio() {
+  stopMouth();
   clearTimeout(compareTimer); compareTimer = null;
   try { playing && playing.stop(); } catch (e) {} playing = null;
   try { player.pause(); } catch (e) {}
@@ -156,6 +158,9 @@ async function playBuffer(buf) {
   setAudioSession("playback");
   const src = audioCtx.createBufferSource();
   src.buffer = buf; src.connect(audioCtx.destination); src.start(); playing = src;
+  // 鳴り始めからの時間（ミリ秒）。口の動きを音に合わせるのに使う
+  const ctx = audioCtx, t0 = ctx.currentTime, lag = ctx.outputLatency || ctx.baseLatency || 0;
+  return () => (ctx.currentTime - t0 - lag) * 1000;
 }
 /* mp3 を <audio> 要素で再生。再生できないとき（自動再生の制限など）は Web Audio に切り替える */
 const memUrl = new Map();            // 端末内の再生済み音声（Blob URL。AudioContext を作り直しても使える）
@@ -171,7 +176,7 @@ async function playMp3(key, bytes) {
       await applySink();
       player.src = url;
       await player.play();
-      return;
+      return () => player.currentTime * 1000;
     } catch (e) {
       if (!/NotAllowed|NotSupported/i.test(String((e && e.name) || e))) throw e;
       usePlayer = false; // 以後は Web Audio で再生
@@ -205,6 +210,8 @@ async function synthAzure(text, rk) {
   const body = rk === "n" ? xmlEsc(text) : `<prosody rate="${RATE_PCT[rk]}">${xmlEsc(text)}</prosody>`;
   const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US"><voice name="${v}">${body}</voice></speak>`;
   const synth = new SDK.SpeechSynthesizer(cfg, null); // null = スピーカーに流さず音声データだけ受け取る
+  const vis = [];
+  synth.visemeReceived = (s, e) => vis.push({ audioOffset: e.audioOffset, visemeId: e.visemeId }); // 口の形の番号と時刻（追加の課金文字数はない）
   try {
     const result = await new Promise((resolve, reject) => synth.speakSsmlAsync(ssml, resolve, reject));
     if (result.reason !== SDK.ResultReason.SynthesizingAudioCompleted) {
@@ -212,7 +219,7 @@ async function synthAzure(text, rk) {
       throw Object.assign(new Error(d.errorDetails || "tts_failed"), { details: d.errorDetails || "" });
     }
     countTts(body.length);
-    return result.audioData; // ArrayBuffer (mp3)
+    return { bytes: result.audioData, vis: M.cleanEvents(vis) }; // bytes：ArrayBuffer (mp3)
   } finally { try { synth.close(); } catch (e) {} }
 }
 function countTts(n) {
@@ -221,32 +228,145 @@ function countTts(n) {
   st().tts.chars += n; saveSettings();
 }
 
-async function say(text, rate) {
+/* ---------- お手本の口の動き（v0.42.0） ----------
+   口の絵を開いている画面（シャドーイング・苦手な音）で読み上げを押すと、音に合わせて動かす。
+   v0.42.0 より前に端末へ保存した音声には口の形の時刻がないので、口の絵を開いて聞いたときだけ作り直す */
+const memVis = new Map();            // key → [[ミリ秒, 番号], …]
+let mouthRun = 0;                    // 動いている間の番号。止めるときに進める
+const mouthWanted = () => !!(st().mouth && [...document.querySelectorAll("[data-mouth-stage]")].some((x) => x.offsetParent));
+function drawMouth(p) {
+  document.querySelectorAll("[data-mouth-stage]").forEach((x) => { x.querySelector(".mo-front").innerHTML = M.frontSVG(p); x.querySelector(".mo-side").innerHTML = M.sideSVG(p); });
+  if (phStage) drawPh(phStage, p);
+}
+let phStage = null;                  // 読み上げに合わせて動かしている、音ごとの絵
+function stopMouth() { if (!mouthRun) return; mouthRun = 0; const el = phStage; phStage = null; drawMouth(M.SHAPES.rest); if (el) restPh(el); }
+let mouthSeq = 0;
+function runMouth(vis, clock, stage = null) {
+  phStage = stage;
+  if (stage) phMsg(stage, "読み上げに合わせて動いています");
+  const id = (mouthRun = ++mouthSeq), end = vis[vis.length - 1][0] + 300;
+  const step = () => {
+    if (mouthRun !== id) return;
+    const ms = clock();
+    if (ms > end) { stopMouth(); return; }
+    drawMouth(M.shapeAt(vis, ms));
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+function mouthNote(t) { document.querySelectorAll("[data-mouth-note]").forEach((x) => { x.textContent = t; x.hidden = !t; }); }
+function mouthHTML() {
+  const on = !!st().mouth;
+  return `<div class="mouth"><button class="btn" data-mouth-toggle aria-expanded="${on}">👄 ${on ? "口の動きを閉じる" : "口の動きを見る"}</button>
+    ${on ? `<div class="mo-stage" data-mouth-stage role="img" aria-label="お手本の口の動き。左が正面の唇、右が横から見た舌の位置"><div class="mo-front">${M.frontSVG(M.SHAPES.rest)}</div><div class="mo-side">${M.sideSVG(M.SHAPES.rest)}</div></div>
+    <p class="note" data-mouth-note hidden style="margin:0"></p>
+    <p class="note" style="margin:0">「お手本」「ゆっくり」を押すと、音に合わせて動きます。形は目安です。think の th は、t と同じ形で出ます（本当は舌先を歯に当てます）。</p>` : ""}</div>`;
+}
+/* 音ごとの口の動き（v0.44.0。v0.43 までは止まった絵）。
+   ・開いたとき／「▶ 動きを見る」：その音の動きを、ゆっくり段階ごとに見せる（音は出ない・Azure も使わない）
+   ・段階のボタン：その形で止める
+   ・同じ枠の中の単語を聞いたとき：読み上げに合わせて動く（say の stage）
+   θ は、読み上げの番号が t と同じで舌の形が違って見えるので、単語を聞いたときも音1つ分の動きを出す */
+let motion = null;                   // 動かしている { el, raf }
+function mouthMotionHTML(ph0) {
+  const ph = S.normPh(ph0), m = M.phonemeMotion(ph);
+  if (!m) return "";
+  const k = m.steps[m.key];
+  return `<div class="mo-ph" data-mo-ph="${esc(ph)}">
+    <div class="mo-stage" role="img" aria-label="/${esc(ph)}/ の口の動き。左が正面の唇、右が横から見た舌の位置"><div class="mo-front">${M.frontSVG(k.p)}</div><div class="mo-side">${M.sideSVG(k.p, k)}</div></div>
+    <ol class="mo-steps">${m.steps.map((x, i) => `<li><button data-mo-step="${i}" class="${i === m.key ? "on" : ""}"><b>${i + 1}</b>${esc(x.cap)}</button></li>`).join("")}</ol>
+    <div class="row"><button class="btn sm" data-mo-play>▶ 動きを見る</button><span class="note" data-mo-msg></span></div>
+    <p class="note" style="margin:0">${m.steps.some((x) => x.touch) ? "黄色い丸＝付ける場所　" : ""}${m.steps.some((x) => x.air) ? "青い矢印＝息や声の出口　" : ""}形は目安です。</p></div>`;
+}
+function drawPh(el, p, mark = {}, i = -1) {
+  el.querySelector(".mo-front").innerHTML = M.frontSVG(p); el.querySelector(".mo-side").innerHTML = M.sideSVG(p, mark);
+  el.querySelectorAll("[data-mo-step]").forEach((b, j) => b.classList.toggle("on", j === i));
+}
+const phMsg = (el, t) => { const x = el.querySelector("[data-mo-msg]"); if (x) x.textContent = t; };
+function restPh(el) { const m = M.phonemeMotion(el.dataset.moPh), k = m.steps[m.key]; phMsg(el, ""); drawPh(el, k.p, k, m.key); }
+function stopMotion() { if (!motion) return; const { el, raf } = motion; motion = null; cancelAnimationFrame(raf); restPh(el); }
+function playMotion(el, loops = 2) {
+  stopMotion();
+  const m = M.phonemeMotion(el.dataset.moPh), len = M.motionLength(m) + 300, me = (motion = { el, raf: 0 });
+  let t0 = null;
+  const frame = (now) => {
+    if (motion !== me) return;
+    if (!el.isConnected) { motion = null; return; }
+    if (t0 == null) t0 = now;
+    const ms = now - t0;
+    if (ms >= len * loops) { stopMotion(); return; }
+    const x = M.motionAt(m, ms % len);
+    drawPh(el, x.p, x.mark ? m.steps[x.i] : {}, x.i);
+    me.raf = requestAnimationFrame(frame);
+  };
+  me.raf = requestAnimationFrame(frame);
+}
+// 開いたら自動で動かす（toggle は親に伝わらないので、捕まえる側で受ける）。「視差効果を減らす」設定の端末では自動では動かさない
+document.addEventListener("toggle", (e) => {
+  const d = e.target; if (!d.matches || !d.matches("details.guide")) return;
+  const el = d.querySelector("[data-mo-ph]"); if (!el) return;
+  if (!d.open) { if (motion && motion.el === el) stopMotion(); return; }
+  if (!matchMedia("(prefers-reduced-motion:reduce)").matches) playMotion(el);
+}, true);
+// 押した単語と同じ枠にある、開いている口の絵
+function phStageFor(btn) {
+  const box = btn.closest("li, .sound");
+  return box ? [...box.querySelectorAll("[data-mo-ph]")].find((x) => x.offsetParent) || null : null;
+}
+
+async function say(text, rate, stage = null) {
+  stopMotion();
+  if (stage && stage.dataset.moPh === "θ") { playMotion(stage, 1); stage = null; }
   unlockAudio();
   const rk = rateKey(rate);
   text = S.speakNumbers(text); // お手本の読み方を採点と同じにそろえる
   const key = `${(tokenCache && tokenCache.voice) || "ava"}|${rk}|${text}`;
+  const want = !!stage || mouthWanted();
+  mouthNote(""); if (stage) phMsg(stage, "");
+  const note = (t) => { mouthNote(t); if (stage) phMsg(stage, t); };
+  const animate = (clock) => {
+    const vis = memVis.get(key);
+    if (!want || !clock) return;
+    if (vis && vis.length) runMouth(vis, clock, stage); else note("この音声では口の動きを出せませんでした。");
+  };
   try {
     if (!audioCtx || !window.SpeechSDK) throw new Error("no_audio");
-    if (usePlayer && useSink() && memUrl.has(key)) return playMp3(key, null);
-    if (memAudio.has(key) && !(usePlayer && useSink())) return playBuffer(memAudio.get(key));
-    const req = new Request("/__tts/" + encodeURIComponent(key));
-    let bytes = null;
-    try { const hit = await (await caches.open(CACHE)).match(req); if (hit) bytes = await hit.arrayBuffer(); } catch (e) {}
-    if (!bytes) {
-      const now = Date.now();
-      ttsRecent = ttsRecent.filter((t) => now - t < 60000);
-      if (now < ttsDisabledUntil || ttsRecent.length >= 18) throw new Error("throttled");
-      ttsRecent.push(now);
-      bytes = await synthAzure(text, rk);
-      try { await (await caches.open(CACHE)).put(req, new Response(bytes.slice(0), { headers: { "Content-Type": "audio/mpeg" } })); } catch (e) {}
+    const req = new Request("/__tts/" + encodeURIComponent(key)), vreq = new Request("/__vis/" + encodeURIComponent(key));
+    if (want && !memVis.has(key)) {
+      try { const hit = await (await caches.open(CACHE)).match(vreq); if (hit) memVis.set(key, await hit.json()); } catch (e) {}
     }
-    return playMp3(key, bytes);
+    const now = Date.now();
+    ttsRecent = ttsRecent.filter((t) => now - t < 60000);
+    const canSynth = now >= ttsDisabledUntil && ttsRecent.length < 18;
+    const redo = want && !memVis.has(key) && canSynth; // 口の動きが要るのに時刻がない → 音声ごと作り直す
+    if (!redo) {
+      if (usePlayer && useSink() && memUrl.has(key)) return animate(await playMp3(key, null));
+      if (memAudio.has(key) && !(usePlayer && useSink())) return animate(await playBuffer(memAudio.get(key)));
+    }
+    let bytes = null, old = null;
+    try { const hit = await (await caches.open(CACHE)).match(req); if (hit) old = await hit.arrayBuffer(); } catch (e) {}
+    if (!redo) bytes = old;
+    if (!bytes) {
+      if (!canSynth) throw new Error("throttled");
+      ttsRecent.push(now);
+      try {
+        const r = await synthAzure(text, rk);
+        bytes = r.bytes; memVis.set(key, r.vis);
+        memAudio.delete(key); memUrl.delete(key); // 時刻は作り直した音声のものなので、前の音声は使わない
+        try {
+          const c = await caches.open(CACHE);
+          await c.put(req, new Response(bytes.slice(0), { headers: { "Content-Type": "audio/mpeg" } }));
+          await c.put(vreq, new Response(JSON.stringify(r.vis), { headers: { "Content-Type": "application/json" } }));
+        } catch (e) {}
+      } catch (e) { if (!old) throw e; bytes = old; } // 作り直せなくても、保存済みの音声があれば鳴らす
+    }
+    return animate(await playMp3(key, bytes));
   } catch (e) {
     const det = String((e && (e.details || e.message)) || e);
     if (/429|Too many|quota|exceed/i.test(det)) ttsDisabledUntil = Date.now() + 60000;
     if (/401|auth/i.test(det)) tokenCache = null;
     if (!ttsWarned && e.message !== "no_audio") { ttsWarned = true; showBanner("Azure の読み上げが一時的に使えないため、ブラウザの読み上げで代わりに再生しています。"); }
+    if (want) note("ブラウザの読み上げでは、口の動きは出せません。");
     browserSay(text, rate);
   }
 }
@@ -261,19 +381,25 @@ let wQueue = [], wCur = null, revealed = false, wDone = 0, wHeld = 0, wDefer = 0
    listen-ex：文字を見せずに例文の音だけを聞いて、例文の意味を4択
    wPick：4択で選んだもの、wRev：声で答える状態 { state: ask|listening|wrong, heard } */
 let wMode = "mc", wChoices = null, wPick = null, wRev = null, wGiveUp = false, wHint = 0; // wHint：「英語で言う」で見たヒントの数（0〜2）
-const isListen = () => wMode === "listen" || wMode === "listen-ex";
+let direct = {};             // 直結の4択の表（src/seed/direct.json）。読めなければ空＝今までどおり日本語で選ぶ
+let wCueAt = 0, wMs = 0;     // 音を鳴らした時刻と、選ぶまでの時間（ミリ秒）
+const isListen = () => wMode === "listen" || wMode === "listen-ex" || wMode === "direct";
 const cueText = () => (wCur ? (wMode === "listen-ex" ? wCur.example : wCur.word) : "");
 function setWordCur(w) {
-  wCur = w || null; revealed = false; wPick = null; wGiveUp = false; wRev = null; wHint = 0;
+  wCur = w || null; revealed = false; wPick = null; wGiveUp = false; wRev = null; wHint = 0; wCueAt = 0; wMs = 0;
   if (!wCur) return;
   wMode = S.wordMode(data.cards.word[wCur.id], wCur);
   if (wMode === "rev") wRev = { state: "ask", heard: "" };
   wChoices = wMode === "listen-ex" ? S.exampleChoices(wCur, data.words) : wMode === "rev" ? null : S.meaningChoices(wCur, data.words);
+  if (S.isDirectTurn(data.cards.word[wCur.id], wCur, direct)) {
+    const c = S.directChoices(wCur, data.words, direct);
+    if (c) { wMode = "direct"; wChoices = c; wRev = null; }
+  }
   // 4択が作れないとき（単語が少ない）は、今までどおり英語を見て答えを見る形にする
   if (isListen() && !wChoices) { wMode = "mc"; wChoices = S.meaningChoices(wCur, data.words); }
 }
 /* 聞いて意味を選ぶ形のときは、出したらすぐに音を鳴らす（ボタンを押した直後なので自動再生が許される） */
-function playListenCue() { if (wCur && isListen() && !revealed) say(cueText(), 0.9); }
+function playListenCue() { if (wCur && isListen() && !revealed) { wCueAt = performance.now(); say(cueText(), 0.9); } }
 function buildWordQueue() {
   const q = S.buildQueue(data.words, data.cards.word, st().newLog, st().newPerDay, "category", "tech", "general");
   // 復習待ちが多い日は、新しい単語を止めて復習を先に終わらせる
@@ -283,14 +409,8 @@ function buildWordQueue() {
   wQueue = r.queue; wHeld = c.held; wDefer = r.deferred;
   setWordCur(wQueue.shift());
 }
-function counts() {
-  const all = [wCur, ...wQueue].filter(Boolean);
-  $("s-wrev").textContent = all.filter((w) => data.cards.word[w.id]).length;
-  $("s-wnew").textContent = all.filter((w) => !data.cards.word[w.id]).length;
-  $("s-sent").textContent = [sCur, ...sQueue].filter(Boolean).length;
-  // 単語・文と同じく「今日の残り」を出す（会話は1日1回が目安。振り返りまで終えると1回）
-  if ($("s-talk")) $("s-talk").textContent = Math.max(0, TALK_GOAL - talkCountToday());
-}
+/* 今日の残りは、練習のメニュー・全画面の見出し・今日のリングに出す（v0.40.0 で画面上部の数字をやめた） */
+function counts() { updateChrome(); }
 function stressHTML(s) {
   return String(s || "").split(/([- ])/).map((p) => p === "-" ? '<span class="sep">·</span>' : p === " " ? '<span class="sep">&nbsp;</span>'
     : `<span class="syl ${/[A-Z]/.test(p) && p === p.toUpperCase() ? "on" : ""}">${esc(p.toLowerCase())}</span>`).join("");
@@ -306,12 +426,12 @@ function renderStudy() {
   const v = $("view-study");
   counts();
   if (!loaded) { v.innerHTML = emptyCard("読み込んでいます", "単語と学習記録を取得しています。"); return; }
-  if (!data.words.length) { v.innerHTML = emptyCard("まだ単語がありません", "「設定」タブの「データ管理」→「初期データを取り込む」から、単語と文を入れてください。"); return; }
+  if (!data.words.length) { v.innerHTML = emptyCard("まだ単語がありません", "「設定」の「データ管理」→「初期データを取り込む」から、単語と文を入れてください。"); return; }
   if (!wCur) { v.innerHTML = emptyCard("今日の単語は終わりです", (wDone ? wDone + "枚を学習しました。" : "") + (wHeld ? `復習がたまっているので、今日の新しい単語（${wHeld}語）はお休みにしました。` : "") + (wDefer ? `残りの復習${wDefer}語は、明日以降に回します。` : "") + "次はシャドーイングに進みましょう。"); return; }
   const w = wCur, s = data.cards.word[w.id];
   const rev = wMode === "rev";
   let h = `<article class="card" aria-live="polite">
-    <div class="row between"><span class="chip">${rev ? "英語で言う" : wMode === "listen" ? "聞いて意味を選ぶ" : wMode === "listen-ex" ? "例文を聞いて意味を選ぶ" : s ? "復習" : "新しい単語"} · ${w.category === "general" ? "一般" : "技術"}</span><span class="note">${esc(w.pos || "")}</span></div>
+    <div class="row between"><span class="chip">${rev ? "英語で言う" : wMode === "listen" ? "聞いて意味を選ぶ" : wMode === "direct" ? "直結：日本語なしで選ぶ" : wMode === "listen-ex" ? "例文を聞いて意味を選ぶ" : s ? "復習" : "新しい単語"} · ${w.category === "general" ? "一般" : "技術"}</span><span class="note">${esc(w.pos || "")}</span></div>
 `;
   if (rev && !revealed) {
     // 逆向き：答え（英単語）は見せず、音も鳴らさない
@@ -320,7 +440,7 @@ function renderStudy() {
       <div class="ex">${esc(S.cloze(w.word, w.example))}</div><div class="tr">${esc(w.translation)}</div>
       <p class="note" style="margin:0">____ に入る英語を、声に出して言いましょう${w.word.includes(" ") ? `（${w.word.split(" ").length}語）` : ""}。</p>
       ${wHint ? `<p class="hintline">ヒント：<span class="hintword" aria-label="${esc(S.wordHint(w.word, wHint).replace(/_/g, "?"))}">${esc(S.wordHint(w.word, wHint))}</span></p>` : ""}
-      ${wRev.state === "wrong" ? `<p class="note" role="alert" style="margin:0;color:var(--again)">「${esc(wRev.heard)}」と聞こえました。もう一度言うか、答えを見てください。</p>` : ""}
+      ${wRev.state === "wrong" ? `<p class="note" role="alert" style="margin:0;color:var(--again)">「${esc(wRev.heard)}」と聞こえました。${wRev.syn ? `「${esc(wRev.syn)}」は類義語です。____ に入る別の語を言うか、答えを見てください。` : "もう一度言うか、答えを見てください。"}</p>` : ""}
       ${lis ? listenBtn("w-say") : `<button class="btn primary" id="w-say">${MIC}${wRev.state === "wrong" ? "もう一度言う" : "英語で言う"}</button>`}
       ${lis ? `<div class="meter" role="img" aria-label="マイクの音量。縦線を超えれば十分です"><i id="mic-level"></i></div><p class="note" id="mic-label" style="margin:-8px 0 0">マイクを準備しています…</p>` : ""}
       <div class="row">${wHint < 2 ? `<button class="btn" id="w-hint" ${lis ? "disabled" : ""}>💡 ${wHint ? "もう少しヒント" : "ヒント"}</button>` : ""}<button class="btn" id="w-giveup" ${lis ? "disabled" : ""}>分からない（答えを見る）</button><button class="linkbtn" id="w-self" ${lis ? "disabled" : ""}>声を出せないので自分で判定</button></div>
@@ -335,16 +455,17 @@ function renderStudy() {
   if (isListen() && !revealed) {
     // 聞いて意味を選ぶ：英語の文字は見せない
     const ex = wMode === "listen-ex", cue = cueText();
-    h += `<p class="note" style="margin:0">${ex ? "例文を聞いて、文の意味を選んでください。" : "音だけを聞いて、意味を選んでください。"}文字は答えのあとに出ます。</p>
+    h += `<p class="note" style="margin:0">${ex ? "例文を聞いて、文の意味を選んでください。" : wMode === "direct" ? "音を聞いて、日本語に訳さずに選んでください。" : "音だけを聞いて、意味を選んでください。"}文字は答えのあとに出ます。</p>
       <div class="row">
         <button class="btn primary" data-say="${esc(cue)}">${SPK}聞く</button>
         <button class="btn" data-say="${esc(cue)}" data-rate="0.6">${SLOW}ゆっくり</button>
       </div>
-      <div class="opts">${wChoices.map((c, i) => `<button class="opt" data-mc="${i}" style="font-family:inherit;font-size:15px">${esc(c.meaning)}</button>`).join("")}</div>
+      <div class="opts ${optsClass()}">${wChoices.map((c, i) => `<button class="opt" data-mc="${i}" style="font-family:inherit;font-size:15px">${esc(c.meaning)}</button>`).join("")}</div>
       <div class="row"><button class="linkbtn" id="reveal">分からない（答えを見る）</button><button class="linkbtn" id="w-noaudio">音を出せないので文字で答える</button></div>
     </article>`;
     v.innerHTML = h;
     bindWordChoices(v, w);
+    v.querySelectorAll("[data-say]").forEach((b) => b.addEventListener("click", () => { if (!wCueAt) wCueAt = performance.now(); }));
     $("w-noaudio").onclick = () => { wMode = "mc"; wChoices = S.meaningChoices(w, data.words); renderStudy(); };
     return;
   }
@@ -368,7 +489,8 @@ function renderStudy() {
     const missed = wGiveUp || (wPick && !wPick.ok) || wHint >= 2;
     const allowed = S.HINT_GRADES[wHint] || S.HINT_GRADES[0];
     const said = rev && wRev && wRev.state === "ok";
-    h += `${wPick ? `<div class="opts">${wChoices.map((c) => `<div class="opt ${c.id === w.id ? "ok" : c.id === wPick.id ? "ng" : ""}" style="font-family:inherit;font-size:15px;cursor:default">${c.id === w.id ? "✓ " : c.id === wPick.id ? "✕ " : ""}${esc(c.meaning)}</div>`).join("")}</div>` : ""}
+    h += `${wPick ? `<div class="opts ${optsClass()}">${wChoices.map((c) => `<div class="opt ${c.id === w.id ? "ok" : c.id === wPick.id ? "ng" : ""}" style="font-family:inherit;font-size:15px;cursor:default">${c.id === w.id ? "✓ " : c.id === wPick.id ? "✕ " : ""}${esc(c.meaning)}</div>`).join("")}</div>` : ""}
+      ${directNoteHTML()}
       ${said ? `<p class="note" style="margin:0;color:var(--good)">✓ ${wHint ? `ヒント${wHint}つで` : ""}言えました（「${esc(wRev.heard)}」）</p>` : ""}
       <div class="row between"><div class="ipa">${esc(w.ipa)}</div><button class="fbbtn" data-fb="word" aria-label="この単語の内容を報告">👎 おかしい</button></div>
       <div class="stress" aria-label="強勢: ${esc(w.stress)}">${stressHTML(w.stress)}</div>
@@ -390,14 +512,30 @@ function renderStudy() {
   v.innerHTML = h;
   bindWordChoices(v, w);
 }
+const optsClass = () => (wMode === "direct" && wChoices && !/[a-z]/i.test(wChoices[0].meaning) ? "emoji" : "");
+/* 直結の答え合わせ：選ぶまでの時間と、日本語で選んだときとの平均の比較（3回以上たまってから） */
+function directNoteHTML() {
+  if (wMode !== "direct" || !wPick) return "";
+  const l = st().directLog || {}, a = l.direct, b = l.ja, x = S.directAvg(a), y = S.directAvg(b);
+  return `<p class="note" style="margin:0">${wPick.ok && wMs > 0 && wMs <= 15000 ? `⏱ ${(wMs / 1000).toFixed(1)}秒で選べました。` : ""}${a && a.timed >= 3 ? `平均：直結 ${x}秒（${a.n}回中${a.ok}回正解）${b && b.timed >= 3 ? `／日本語 ${y}秒（${b.n}回中${b.ok}回正解）` : ""}` : ""}</p>`;
+}
 /* 4択と「分からない」のボタン（英語を見て選ぶ・聞いて選ぶで共通） */
 function bindWordChoices(v, w) {
-  const r = $("reveal"); if (r) r.onclick = () => { if (wChoices) wGiveUp = true; revealed = true; renderStudy(); say(w.word, 0.9); };
+  const r = $("reveal"); if (r) r.onclick = () => { if (wChoices) { wGiveUp = true; logDirect(w, false); } revealed = true; renderStudy(); say(w.word, 0.9); };
   v.querySelectorAll("[data-mc]").forEach((b) => (b.onclick = () => {
     const c = wChoices[+b.dataset.mc];
     wPick = { id: c.id, ok: c.id === w.id };
+    wMs = wCueAt ? performance.now() - wCueAt : 0;
+    logDirect(w, wPick.ok);
     revealed = true; renderStudy(); say(w.word, 0.9);
   }));
+}
+// 比べるのは、同じくらい覚えた単語（reps 3 以上）を音だけで選んだときだけ
+function logDirect(w, ok) {
+  if (wMode !== "direct" && wMode !== "listen") return;
+  if (((data.cards.word[w.id] || {}).reps || 0) < S.DIRECT_FROM) return;
+  st().directLog = S.directLogAdd(st().directLog, wMode === "direct" ? "direct" : "ja", ok, wMs);
+  saveSettings();
 }
 /* 逆向きの単語：英語を声で言って、合っているか判定する（発音の点数は付けない） */
 async function wordListen() {
@@ -412,7 +550,7 @@ async function wordListen() {
   if (!text) { wRev.state = "ask"; renderStudy(); return; }
   wRev.heard = text.replace(/[.?!]+$/, "");
   if (S.matchSpoken(w.word, text)) { wRev.state = "ok"; revealed = true; renderStudy(); say(w.word, 0.9); }
-  else { wRev.state = "wrong"; renderStudy(); }
+  else { wRev.state = "wrong"; wRev.syn = S.matchSynonym(w, text); renderStudy(); } // 類義語なら「類義語です」と添える（正解にはしない）
 }
 function gradeWord(g) {
   const w = wCur; if (!w) return;
@@ -433,6 +571,15 @@ function gradeWord(g) {
 
 /* ================= シャドーイング＋発音評価 ================= */
 let sBestNg = 0;
+let sTries = 0, sUnderstood = false; // この文で今回録音した回数と、1回でも「通じた」か（v0.37.0）
+let sDetail = false;                 // 点数と改善点を開いているか（次の文でも保つ）
+function resetBest() { sBest = null; sBestNg = 0; sTries = 0; sUnderstood = false; }
+// 今回の結果での復習の評価。フレーズ帳で「言えなかった」ときは、卒業も含めて「もう一度」のまま
+function sentenceGrade(s) {
+  const raw = recallOf(s) === "ng" ? "again" : S.gradeFromScore(sBest, sBestNg, st().strictness);
+  const tries = S.practiceCount(data.cards.sentence[s.id]) + sTries;
+  return { raw, tries, g: recallOf(s) === "ng" ? raw : S.graduate(raw, sUnderstood, tries) };
+}
 const sRetried = new Set(), wRetried = new Set(); // 今日その場で出し直した文・単語
 const sExtra = new Set(); // 苦手な音の練習でシャドーイングに足した文
 /* フレーズ帳の文は、先に日本語（または直す前の言い方）から英語を思い出してもらう（検索練習）。
@@ -463,7 +610,7 @@ function buildSentenceQueue() {
   const rest = q.filter((x) => !isNewPhrase(x));
   const dueCount = rest.filter((x) => data.cards.sentence[x.id]).length;
   sQueue = [...rest.slice(0, dueCount), ...q.filter(isNewPhrase), ...rest.slice(dueCount)];
-  sCur = sQueue.shift() || null; sBest = null; sBestNg = 0; sResult = null; openWord = -1;
+  sCur = sQueue.shift() || null; resetBest(); sResult = null; openWord = -1;
 }
 let tokenCache = null;
 async function speechToken() {
@@ -476,7 +623,7 @@ function renderShadow() {
   const v = $("view-shadow");
   counts();
   if (!loaded) { v.innerHTML = emptyCard("読み込んでいます", ""); return; }
-  if (!data.sentences.length) { v.innerHTML = emptyCard("まだ文がありません", "「設定」タブの「データ管理」から初期データを取り込んでください。"); return; }
+  if (!data.sentences.length) { v.innerHTML = emptyCard("まだ文がありません", "「設定」の「データ管理」から初期データを取り込んでください。"); return; }
   if (!sCur) { v.innerHTML = emptyCard("今日の文は終わりです", (sDone ? sDone + "文を練習しました。" : "") + (sHeld ? `復習がたまっているので、今日の新しい文（${sHeld}文）はお休みにしました。` : "") + (sDefer ? `残りの復習${sDefer}文は、明日以降に回します。` : "") + "仕上げに「練習」をどうぞ。"); return; }
   const s = sCur, c = data.cards.sentence[s.id];
   if (drill && drill.sid !== s.id) drill = null;
@@ -486,7 +633,7 @@ function renderShadow() {
   const r = sResult;
   let h = `<article class="card" aria-live="polite">
     <div class="row between"><span class="chip">${c ? "復習" : "新しい文"} · ${esc(s.scene || "")}${rc === "ok" ? " · ✓ 思い出せた" : rc === "ng" ? " · もう一度覚える" : ""}</span>
-      <span class="row" style="gap:8px"><span class="note">${c && c.best != null ? "最高 " + c.best + "点" : ""}</span><button class="fbbtn" data-fb="sentence" aria-label="この文の内容や評価を報告">👎</button></span></div>
+      <span class="row" style="gap:8px"><span class="note">${c && c.best != null ? "最高 " + c.best + "点" : ""}</span>${s.phrase ? `<button class="fbbtn" data-edit-phrase="${esc(s.id)}" aria-label="このフレーズを直す">✏️ 直す</button>` : ""}<button class="fbbtn" data-fb="sentence" aria-label="この文の内容や評価を報告">👎</button></span></div>
     <p class="sent ${hide ? "hidden" : ""}" id="sent-text">${esc(s.text)}</p>
     ${!hide && S.speakNumbers(s.text) !== s.text ? `<p class="note" style="margin:-6px 0 0">読み方：${esc(S.speakNumbers(s.text))}</p>` : ""}
     ${sShowJa ? `<p class="tr" style="margin:-6px 0 0">${s.ja ? esc(s.ja) : jaPending.has(s.id) ? '<span class="note">訳を作っています…</span>' : '<span class="note">訳がありません</span>'}</p>` : ""}
@@ -497,6 +644,7 @@ function renderShadow() {
       ${s.ja || s.phrase ? `<button class="btn" id="toggle-ja">${sShowJa ? "訳を隠す" : "訳を見る"}</button>` : ""}
       ${hide ? `<button class="btn" id="show-text">文を見る</button>` : ""}
     </div>
+    ${recording && !drillRec ? "" : mouthHTML()}
     <div class="row" style="gap:12px">${outputSelectHTML("out-sel-shadow")}${gainSelectHTML("gain-sel-shadow")}</div>
     ${recButtonHTML("rec", recording && !drillRec, r ? "もう一度話す" : "話す（録音して評価）")}
     ${recording && !drillRec && recPhase === "listen" ? `<div class="meter" role="img" aria-label="マイクの音量。縦線を超えれば十分です"><i id="mic-level"></i></div>
@@ -506,11 +654,18 @@ function renderShadow() {
   if (r) {
     const fb = S.pronFeedback(r, st().strictness);
     const MARK = { ok: "✓", mid: "△", ng: "✕", omit: "✕", ins: "" };
-    h += `<div class="verdict ${fb.verdict.level}" role="status">
+    const und = S.understood(r), sg = sentenceGrade(s);
+    h += `<div class="verdict ${und ? "ok" : "mid"}" role="status">
+        <b>${und ? "✓ 通じた" : "もう少し"}</b>
+        <span>${und ? "多少の崩れがあっても、意味は伝わる発音です。" : "聞き取りにくい単語があります。お手本をゆっくり聞いて、もう一度話してみましょう。"}</span>
+        ${sg.g !== sg.raw ? `<span>🎓 ${sg.tries}回練習して通じるようになったので、「もう一度」にせず次の復習へ進みます。</span>` : ""}
+      </div>
+      ${myRecHTML(s.text)}
+      <details id="s-detail" class="s-detail" ${sDetail || drill ? "open" : ""}><summary>点数と改善点を見る</summary><div class="s-detail-body">
+      <div class="verdict ${fb.verdict.level}">
         <b>${fb.verdict.level === "ok" ? "✓" : fb.verdict.level === "mid" ? "△" : "✕"} ${esc(fb.verdict.en)}（${esc(fb.verdict.ja)}）</b>
         <span>${esc(fb.verdict.msg)}</span>
       </div>
-      ${myRecHTML(s.text)}
       <div class="scores">
         <div class="sc main"><div class="v">${r.judge}</div><div class="k">判定点</div></div>
         <div class="sc"><div class="v">${r.acc}</div><div class="k">正確さ</div></div>
@@ -528,11 +683,13 @@ function renderShadow() {
         </li>`).join("")}</ol></div>` : ""}
       <p class="note" style="margin:0">Azure の総合点 ${r.pron}点${r.judge < r.pron ? ` から、崩れた単語の分を減点しています（採点：${esc((S.STRICTNESS[st().strictness]?.label || "").replace(/（.*）/, ""))}）` : ""}${r.ngCount && r.judge >= 90 && st().strictness !== "standard" ? `。「要練習」の単語が${r.ngCount}語あるので、「覚えた」にはなりません` : ""}</p>
       <div class="legend"><span><i style="background:var(--good)"></i>✓ 良い</span><span><i style="background:var(--hard)"></i>△ あと少し</span><span><i style="background:var(--again)"></i>✕ 要練習</span><span>取り消し線＝言い落とし</span></div>
-      ${drill ? drillHTML() : openWord >= 0 && r.words[openWord] ? `<div><p class="note" style="margin:0 0 4px">「${esc(r.words[openWord].w)}」の音ごとの点数</p>
-        <div class="phon">${r.words[openWord].ph.map(([p, a]) => `<span style="border-color:${a < 60 ? "var(--again)" : a < 80 ? "var(--hard)" : "var(--good)"}">${esc(p)} ${a}</span>`).join("") || '<span class="note">音素データなし</span>'}</div>
+      ${drill ? drillHTML() : openWord >= 0 && r.words[openWord] ? `<div><p class="note" style="margin:0 0 4px">「${esc(r.words[openWord].w)}」の音ごとの点数${r.words[openWord].acc != null ? `（単語 ${r.words[openWord].acc}点）` : ""}</p>
+        <div class="phon">${r.words[openWord].ph.map(([p, a, heard]) => `<span style="border-color:${a < 60 ? "var(--again)" : a < 80 ? "var(--hard)" : "var(--good)"}">${esc(p)}${heard && a < 80 ? `→${esc(heard)}` : ""} ${a}</span>`).join("") || '<span class="note">音素データなし</span>'}</div>
+        ${weakSoundsHTML(r.words[openWord])}
         <div class="row" style="margin-top:6px"><button class="btn" data-say="${esc(r.words[openWord].w)}" data-rate="0.6">${SLOW}この単語をゆっくり</button>${r.words[openWord].err !== "Insertion" ? `<button class="btn" data-drill="${esc(r.words[openWord].w)}" ${recording ? "disabled" : ""}>${MIC}この単語を練習</button>` : ""}</div></div>` : `<p class="note" style="margin:0">単語をタップすると、音ごとの点数が見られます。</p>`}
       ${r.recognized ? `<p class="note" style="margin:0">聞き取られた文：${esc(r.recognized)}</p>` : ""}
-      <button class="btn primary" id="next-sent">次の文へ（今回の最高 ${sBest}点で記録）</button>`;
+      </div></details>
+      <button class="btn primary" id="next-sent">次の文へ${sDetail ? `（今回の最高 ${sBest}点で記録）` : ""}</button>`;
   } else {
     h += `<p class="note" style="margin:0">お手本を聞いて、すぐ後に同じリズムで話してみましょう。1文30秒以内です。</p>`;
   }
@@ -544,6 +701,7 @@ function renderShadow() {
   bindOutputSelect("out-sel-shadow", renderShadow);
   bindGainSelect("gain-sel-shadow", renderShadow);
   if ($("next-sent")) $("next-sent").onclick = nextSentence;
+  if ($("s-detail")) $("s-detail").querySelector("summary").onclick = (e) => { e.preventDefault(); if (recording) return; sDetail = !$("s-detail").open; if (!sDetail) drill = null; renderShadow(); };
   if ($("drill-rec")) $("drill-rec").onclick = () => (drillRec ? stopRec && stopRec() : drillRecord());
   if ($("drill-close")) $("drill-close").onclick = () => { drill = null; renderShadow(); };
   if ($("rec-play")) $("rec-play").onclick = playRecDiag;
@@ -570,13 +728,14 @@ function guideHTML(g, { fix = "", heard = "", ph = "", open = true } = {}) {
   if (!g) return "";
   const line = (icon, k, v) => (v && v !== "関係なし" ? `<div class="gl"><span class="gk">${icon} ${k}</span><span>${esc(v)}</span></div>` : "");
   const body = `${fix ? `<div class="gfix">🔧 ${heard ? `/${esc(heard)}/ に聞こえたときの直し方：` : ""}${esc(fix)}</div>` : ""}
+    ${mouthMotionHTML(ph)}
     ${line("👄", "唇", g.lips)}${line("👅", "舌", g.tongue)}${line("🔊", "声・息", g.voice)}
     ${g.ng ? `<div class="gl"><span class="gk">⚠️ 注意</span><span>${esc(g.ng)}</span></div>` : ""}
     ${g.ex && g.ex.length ? `<div class="row gex"><span class="note">同じ音の単語：</span>${g.ex.map((x) => `<button class="btn sm" data-say="${esc(x)}" data-rate="0.6">${SLOW}${esc(x)}</button>`).join("")}</div>` : ""}`;
   const head = `<span class="gkana">カナの目安：${esc(g.kana)}</span>`;
   return open
     ? `<div class="guide">${head}${body}</div>`
-    : `<details class="guide"><summary>${ph ? `/${esc(ph)}/ ` : "この音"}の口の形・舌の位置を見る</summary>${body}</details>`;
+    : `<details class="guide"><summary>${ph ? `/${esc(ph)}/ ` : "この音"}の口と舌の動きを見る</summary>${body}</details>`;
 }
 
 /* ---------- 単語の発音練習：シャドーイングでつまずいた単語を、文の中の短いまとまりで言って、その単語だけを評価する ----------
@@ -628,6 +787,13 @@ function chunkHTML(chunk, w) {
     return esc(x);
   }).join(" ");
 }
+// シャドーイングの結果：開いている単語で点を下げている音（最大2つ）と、何に聞こえたか・直し方（v0.30.0）
+function weakSoundsHTML(w) {
+  const weak = S.wordWeak(w, st().strictness);
+  if (!weak.length) return `<p class="note" style="margin:4px 0 0">この単語の音は、どれも「良い」の基準を超えています。</p>`;
+  return `<p class="note" style="margin:6px 0 4px">点を下げている音${weak[0].heard ? "（→の右は、実際にそう聞こえた音）" : ""}</p>
+    <ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:10px">${weak.map((t) => `<li><span class="ipa">/${esc(t.ph)}/</span><span class="note">（${t.score}点）</span>${t.heard ? ` <span class="note">/${esc(t.ph)}/ が /${esc(t.heard)}/ に近く聞こえました</span>` : ""}<div>${esc(t.tip)}</div>${guideHTML(t.guide, { fix: t.fix, heard: t.heard, ph: t.ph, open: false })}</li>`).join("")}</ol>`;
+}
 function drillHTML() {
   const d = drill, x = d.res;
   const col = (a) => (a < 60 ? "var(--again)" : a < 80 ? "var(--hard)" : "var(--good)");
@@ -649,7 +815,7 @@ function drillHTML() {
     h += `<div class="verdict ${x.pass ? "ok" : x.level === "mid" ? "mid" : "ng"}" role="status"><b>${x.pass ? "✓ 合格" : x.level === "mid" ? "△ あと少し" : "✕ 要練習"}（${x.acc ?? 0}点）</b>
         <span>${x.pass ? "文に戻って、もう一度通して話してみましょう。" : "下の音を意識して、お手本の「ゆっくり」をまねしてから言い直しましょう。"}</span></div>
       <div class="phon">${x.ph.map(([p, a, heard]) => `<span style="border-color:${col(a)}">${esc(p)}${heard && a < 80 ? `→${esc(heard)}` : ""} ${a}</span>`).join("") || '<span class="note">音素データなし</span>'}</div>
-      ${x.weak.length ? `<ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:10px">${x.weak.map((t) => `<li><span class="ipa">/${esc(t.ph)}/</span><span class="note">（${t.score}点）</span>${t.heard ? ` <span class="note">/${esc(t.ph)}/ が /${esc(t.heard)}/ に近く聞こえました</span>` : ""}<div>${esc(t.tip)}</div>${guideHTML(t.guide, { fix: t.fix, heard: t.heard })}</li>`).join("")}</ol>` : ""}`;
+      ${x.weak.length ? `<ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:10px">${x.weak.map((t) => `<li><span class="ipa">/${esc(t.ph)}/</span><span class="note">（${t.score}点）</span>${t.heard ? ` <span class="note">/${esc(t.ph)}/ が /${esc(t.heard)}/ に近く聞こえました</span>` : ""}<div>${esc(t.tip)}</div>${guideHTML(t.guide, { fix: t.fix, heard: t.heard, ph: t.ph })}</li>`).join("")}</ol>` : ""}`;
   }
   h += `<div class="row">${x && x.pass ? `<button class="btn primary" id="drill-close" style="width:auto;flex:1">文に戻る</button>` : `<button class="btn" id="drill-close">文に戻る</button>`}</div>
     <p class="note" style="margin:0">→の右は、実際にそう聞こえた音です。単語の練習は復習の予定や発音の記録には入りません。</p>
@@ -706,7 +872,7 @@ function updateMeter(db) {
   if (label) label.textContent = db >= OK_DB ? "聞こえています" : db >= QUIET_DB ? "声が小さめです。マイクに近づくか、感度を上げてください" : "聞こえていません。話してみてください";
 }
 
-async function openMic(onPcm, onLevel) {
+async function openMic(onPcm, onLevel, keepSec = 40) {
   setAudioSession("play-and-record");
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true }, video: false,
@@ -745,7 +911,7 @@ async function openMic(onPcm, onLevel) {
       out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
     }
     carry = carry + n * ratio - x.length;
-    if (mic.samples < 16000 * 40) mic.pcm.push(out); // 40 秒分まで（再生・再認識の診断用。端末のメモリだけに置く）
+    if (mic.samples < 16000 * keepSec) mic.pcm.push(out); // 既定 40 秒分まで（再生・再認識の診断用。端末のメモリだけに置く。持ちネタは 90 秒）
     mic.samples += n;
     onPcm(out.buffer);
     const db = 20 * Math.log10(Math.max(Math.sqrt(sq / n), 1e-6)); // 区間の平均音量（dBFS）
@@ -893,23 +1059,27 @@ function recDiagText(d) {
   const rate = d.trackRate && d.trackRate !== d.ctxRate ? `処理 ${d.ctxRate}Hz／マイク ${d.trackRate}Hz` : `${d.ctxRate}Hz`;
   return `理由：${d.why}／送った音声 ${d.sentSec}秒・実際 ${d.wallSec}秒（${rate}）／${profText(d.prof, d.gain)}／発音評価なしでの認識：${d.plain || "未実施"}${d.variants ? "／設定を変えた再評価：" + d.variants : ""}／お手本：${d.ref}`;
 }
-// 送った 16kHz の音声を、端末の再生用の周波数に直して鳴らす。鳴らした長さ（秒）を返す
-function playPcm(chunks) {
+// 送った 16kHz の音声を、端末の再生用の周波数に直して鳴らす。鳴らした長さ（秒）を返す。
+// gain：音量の倍率。onEnd：最後まで鳴り終わったときだけ呼ぶ（途中で止めたときは呼ばない）
+function playPcm(chunks, { gain = 1, onEnd = null } = {}) {
   if (!chunks || !chunks.length) return 0;
   unlockAudio(); if (!audioCtx) return 0;
   const n = chunks.reduce((s, c) => s + c.length, 0);
   const rate = audioCtx.sampleRate, m = Math.floor((n * rate) / 16000);
   const src = new Float32Array(n); let o = 0;
-  for (const c of chunks) { for (let i = 0; i < c.length; i++) src[o + i] = c[i] / 32768; o += c.length; }
+  for (const c of chunks) { for (let i = 0; i < c.length; i++) src[o + i] = Math.max(-1, Math.min(1, (c[i] / 32768) * gain)); o += c.length; }
   const buf = audioCtx.createBuffer(1, m, rate), ch = buf.getChannelData(0);
   for (let i = 0; i < m; i++) { const t = (i * 16000) / rate, a = Math.floor(t), f = t - a; ch[i] = (src[a] || 0) * (1 - f) + (src[a + 1] || 0) * f; }
   playBuffer(buf);
+  const node = playing;
+  if (onEnd && node) node.onended = () => { if (playing === node) onEnd(); };
   return n / 16000;
 }
 function playRecDiag() { if (recDiag) playPcm(recDiag.pcm); }
 
 /* ---------- 自分の録音を聞き返す（v0.22.0） ----------
    直近の録音を端末のメモリにだけ置く（Azure には保存しない）。前後の無音は切る。
+   小さい録音は、聞き返すときだけ音量を上げる（採点に送る音は変えない。v0.43.1）。
    聞き比べ：自分の録音 → 少し間をあけて → お手本 の順に鳴らす */
 let myRec = null;      // シャドーイングの直近の録音 { key: お手本の文, pcm: Int16Array }
 let lastHeard = null;  // 会話などで直近に文字にした録音（Int16Array）
@@ -917,8 +1087,9 @@ const keepPcm = (mic) => (mic && mic.peak >= 0.01 && mic.pcm.length ? S.trimSile
 function playMine(pcm, thenSay) {
   if (!pcm) return;
   stopAudio();
-  const sec = playPcm([pcm]);
-  if (thenSay && sec) compareTimer = setTimeout(() => { compareTimer = null; say(thenSay, 0.9); }, sec * 1000 + 600);
+  // お手本は、録音が実際に鳴り終わってから。長さから計った時刻だと、音の出始めが遅れたときに録音の終わりが切れる
+  const next = () => { compareTimer = setTimeout(() => { compareTimer = null; say(thenSay, 0.9); }, 600); };
+  playPcm([pcm], { gain: S.playGain(pcm), onEnd: thenSay ? next : null });
 }
 const myRecHTML = (key) => (myRec && myRec.key === key && !recording
   ? `<div class="row"><button class="btn" id="my-play">🎧 自分の声を聞く</button><button class="btn" id="my-compare">🎧→${SPK} 聞き比べ（自分→お手本）</button></div>`
@@ -1025,7 +1196,7 @@ async function assessOnce(refText, opts = {}) {
     clearTimeout(timer);
     abortRec = null; stopRec = null;
     if (mic) { lastPeak = mic.peak; lastMaxDb = mic.maxDb; lastStats = { ...micStats(mic), ok: !!out }; }
-    if (mic && sCur && refText === sCur.text) { const pcm = keepPcm(mic); if (pcm) myRec = { key: refText, pcm }; } // 単語の練習（2〜4語）の録音では上書きしない
+    if (mic && sCur && refText === sCur.text) { const pcm = keepPcm(mic); myRec = pcm ? { key: refText, pcm } : null; } // 単語の練習（2〜4語）の録音では上書きしない
     try { mic && mic.close(); } catch (e) {}
     try { push && push.close(); } catch (e) {}
     try { recognizer && recognizer.close(); } catch (e) {}
@@ -1040,11 +1211,13 @@ async function assessOnce(refText, opts = {}) {
 async function startAssessment() {
   if (recording || !sCur) return;
   const target = sCur;
-  const r = await assessOnce(target.text, { prosody: st().prosody === true });
+  // 話された音の候補（nBestPhonemeCount）も受け取り、点の低い音が何に聞こえたかを出す（基本料金の範囲。v0.30.0）
+  const r = await assessOnce(target.text, { prosody: st().prosody === true, nbestPhonemes: 5 });
   if (r && sCur === target) {
     const j = S.judgeScore(r, st().strictness);
     r.judge = j.score; r.ngCount = j.ng;
-    sResult = r; drill = null; openWord = r.words.findIndex((w) => S.wordClass(w, st().strictness) === "ng");
+    sTries++; sUnderstood = sUnderstood || S.understood(r);
+    sResult = r; drill = null; openWord = S.focusWord(r.words, st().strictness);
     // 「今回の最高」は判定点で比べる。同点なら要練習の単語が少ない方
     if (sBest == null || r.judge > sBest || (r.judge === sBest && r.ngCount < sBestNg)) { sBest = r.judge; sBestNg = r.ngCount; }
     queueSave(() => api("attempts", { method: "POST", body: JSON.stringify({ sentenceId: target.id, text: target.text, pron: r.pron, judge: r.judge, strictness: st().strictness, acc: r.acc, flu: r.flu, comp: r.comp, ...(r.pros != null ? { pros: r.pros, pronAz: r.pronAz } : {}), recognized: r.recognized, words: r.words }) }));
@@ -1059,12 +1232,14 @@ function nextSentence() {
     const prev = data.cards.sentence[s.id];
     const wasNew = !prev;
     // フレーズ帳で「言えなかった」ときは、発音の点にかかわらず「もう一度」（明日また思い出す）
-    const g = recallOf(s) === "ng" ? "again" : S.gradeFromScore(sBest, sBestNg, st().strictness);
+    // 10回以上練習して「通じた」文は、「もう一度」にしない（卒業。v0.37.0）
+    const { g, raw, tries } = sentenceGrade(s);
     // 苦手な音の練習で足した文（復習の時期がまだ来ていない）は、予定を進めない。最高点は記録し、「もう一度」なら明日に前倒し
     const extra = sExtra.has(s.id) && prev && prev.due > Date.now();
-    if (!extra) noteRetention("sentence", prev, g);
+    if (!extra) noteRetention("sentence", prev, raw); // 定着率は卒業を入れず、点数どおりに数える
     if (!extra && wasDue(prev)) bumpLog("revSentLog"); // 1日の復習の上限に数える
     const next = extra ? (g === "again" ? S.applyTalkUse(prev, false) : { ...prev }) : S.nextState(prev, g);
+    next.tries = tries;
     next.best = Math.max(prev && prev.best != null ? prev.best : 0, sBest);
     data.cards.sentence[s.id] = next;
     saveCard("sentence", s.id);
@@ -1073,7 +1248,7 @@ function nextSentence() {
     if (g === "again" && !sRetried.has(s.id)) { sRetried.add(s.id); sQueue.splice(Math.min(3, sQueue.length), 0, s); }
     sDone++;
   }
-  sCur = sQueue.shift() || null; sBest = null; sBestNg = 0; sResult = null; openWord = -1;
+  sCur = sQueue.shift() || null; resetBest(); sResult = null; openWord = -1;
   sRecall = { id: null, state: "ask" }; // 出し直しのときも、もう一度思い出すところから
   if (graded) habitTick("s");
   renderShadow();
@@ -1083,7 +1258,7 @@ function nextSentence() {
    場面を選ぶ → 相手（AI）の最初の一言 → 「話す」で返事 → 相手の返事（読み上げ） … → 振り返り
    相手の発言は、最初は文字を隠す（聞き取り重視）。録音はシャドーイングと同じ仕組み（音量メーター・感度） */
 let scenes = null, talk = null, seedScenes = null;
-const micBusy = () => recording || !!(wRev && wRev.state === "listening") || !!(talk && talk.listening) || !!(comp && comp.state === "listening");
+const micBusy = () => recording || !!(wRev && wRev.state === "listening") || !!(talk && talk.listening) || !!(comp && comp.state === "listening") || !!(story && story.listening);
 async function loadScenes() {
   if (scenes) return scenes;
   if (!seedScenes) { try { seedScenes = await (await fetch("/seed/scenes.json", { cache: "no-store" })).json(); } catch (e) { seedScenes = []; } }
@@ -1098,31 +1273,50 @@ const TALK_MAX = 8; // api/src/roleplay.js の MAX_TURNS と同じ
 // 同じ場面でも毎回少し変える：相手の性格（ここから1つ）と、場面の変化球（scenes.json の twists から1つ）
 const PERSONAS = ["friendly and patient", "busy and a bit brief", "talkative and speaks a little fast", "curious and asks a lot of questions", "calm and polite"];
 
+const SCENE_PAGE = 20;
+let talkPanel = "", sceneQ = "", sceneGroup = "all", sceneMax = SCENE_PAGE;
+function renderSceneRows() {
+  if (!$("scene-rows") || !scenes) return;
+  const groups = [...new Set(scenes.map((x) => x.group || "その他"))], played = st().scenePlayed || {};
+  if (sceneGroup !== "all" && !groups.includes(sceneGroup)) sceneGroup = "all";
+  $("scene-groups").innerHTML = [["all", "すべて"], ...groups.map((g) => [g, g])].map(([k, l]) => `<button class="fchip" data-scene-group="${esc(k)}" aria-pressed="${k === sceneGroup}">${esc(l)}</button>`).join("");
+  // 新しく届いた場面を上に
+  const hit = S.findScenes(scenes, { q: sceneQ, group: sceneGroup }).sort((a, b) => ((b.added || "") > (a.added || "") ? 1 : (b.added || "") < (a.added || "") ? -1 : 0));
+  const rest = hit.length - sceneMax, today = S.ymd(), md = (d) => `${+d.slice(5, 7)}/${+d.slice(8)}`;
+  $("scene-rows").innerHTML = (hit.length ? `<div class="list">${hit.slice(0, sceneMax).map((x) => `<button class="li scene-li" data-scene="${esc(x.id)}"><span class="scene-emoji" aria-hidden="true">${esc(x.emoji || "💬")}</span>
+      <span class="grow"><b>${esc(x.title)}</b><span class="m">${esc(x.goal_ja || "")}</span></span><span class="m">${played[x.id] ? md(played[x.id]) : x.added === today ? "新着" : ""}</span></button>`).join("")}</div>`
+    : `<div class="list"><div class="li"><span class="note">見つかりませんでした。別の言葉か、分野を「すべて」にして探してください。</span></div></div>`)
+    + (rest > 0 ? `<button class="btn" id="scene-next" style="width:100%;justify-content:center;margin-top:12px">さらに表示（残り${rest}件）</button>` : "");
+  if ($("scene-next")) $("scene-next").onclick = () => { sceneMax += SCENE_PAGE; renderSceneRows(); };
+}
 async function renderTalk() {
   const v = $("view-talk");
   counts();
+  if (story && !talk) return renderStory(v);
   if (!talk) {
     const list = await loadScenes();
     if (talk) return renderTalk();
-    // 今日の新しい場面 → 最近7日 → 分野ごと（場面が多い分野は折りたたむ）
-    const today = S.ymd(), weekAgo = S.ymd(Date.now() - 7 * 86400000);
-    const btn = (sc) => `<button class="scene-btn" data-scene="${esc(sc.id)}"><span class="scene-emoji" aria-hidden="true">${esc(sc.emoji || "💬")}</span>
-        <span class="grow"><b>${esc(sc.title)}</b><span class="note" style="display:block">${esc(sc.goal_ja || "")}</span>${(sc.targets || []).length ? `<span class="note targets">使ってみたい表現：${sc.targets.map(esc).join(" / ")}</span>` : ""}</span></button>`;
-    const isNew = list.filter((sc) => sc.added === today);
-    const recent = list.filter((sc) => sc.added && sc.added < today && sc.added >= weekAgo).sort((a, b) => (b.added > a.added ? 1 : -1));
-    const groups = [...new Set(list.map((sc) => sc.group || "その他"))];
-    setTimeout(() => { const pb = $("phrasebook"); if (pb) pb.ontoggle = () => (pbOpen = pb.open); const tb = $("toolbook"); if (tb) tb.ontoggle = () => (tbOpen = tb.open); });
-    v.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">
-      <article class="card" style="gap:8px"><h2 style="margin:0;font-size:18px">場面を選んで会話する</h2>
-        <p class="note" style="margin:0">1日1回・10分ほどが目安です（今日 ${talkCountToday()} 回）。場面は毎日1つ増え、同じ場面でも毎回少し展開が変わります。相手の発言は最初は文字を隠しています。</p></article>
-      ${phrasebookHTML()}
-      <details class="card phrasebook" id="toolbook" ${tbOpen ? "open" : ""}><summary><b>🧰 会話の道具</b> <span class="note">聞き取れないとき・言葉に詰まったときの表現</span></summary>
-        <p class="note" style="margin:8px 0 0">全部聞き取れなくても、聞き返したり確かめたりすれば会話は続けられます。「＋保存」でフレーズ帳に入り、シャドーイングで練習できます。</p>${toolsListHTML()}</details>
-      ${isNew.length ? `<h3 class="scene-group">🆕 今日の新しい場面</h3><div class="scene-list">${isNew.map(btn).join("")}</div>` : ""}
-      ${recent.length ? `<h3 class="scene-group">最近の場面</h3><div class="scene-list">${recent.map(btn).join("")}</div>` : ""}
-      ${groups.map((g) => { const items = list.filter((sc) => (sc.group || "その他") === g).sort((a, b) => ((b.added || "") > (a.added || "") ? 1 : -1));
-        return `<details class="scene-fold" ${items.length <= 10 ? "open" : ""}><summary class="scene-group">${esc(g)}（${items.length}）</summary><div class="scene-list" style="margin-top:8px">${items.map(btn).join("")}</div></details>`; }).join("") || emptyCard("場面を読み込めませんでした", "ページを開き直してください。")}
+    // 今日のおすすめ1つ → 持ちネタ・フレーズ帳・会話の道具（押した1つだけ開く） → ほかの場面を検索（v0.41.0）
+    const rec = S.recommendScene(list, st().scenePlayed, S.ymd());
+    const panels = [...(storyTopics().length ? [["story", "持ちネタ"]] : []), ["phrase", "フレーズ帳"], ["tools", "会話の道具"]];
+    if (!panels.some(([k]) => k === talkPanel)) talkPanel = "";
+    const panel = talkPanel === "story" ? storyListHTML() : talkPanel === "phrase" ? phrasebookHTML()
+      : talkPanel === "tools" ? `<div class="card phrasebook"><p class="note" style="margin:0">全部聞き取れなくても、聞き返したり確かめたりすれば会話は続けられます。「＋保存」でフレーズ帳に入り、シャドーイングで練習できます。</p>${toolsListHTML()}</div>` : "";
+    v.innerHTML = `<div style="display:flex;flex-direction:column;gap:14px">
+      ${rec ? `<article class="card reco"><span class="reco-k">今日のおすすめ${talkCountToday() ? `（今日 ${talkCountToday()}回 話しました）` : ""}</span>
+        <div><h2>${esc(rec.title)}</h2><p>${esc(rec.goal_ja || "")}</p></div>
+        ${(rec.targets || []).length ? `<p>使ってみたい表現　<b>${rec.targets.map(esc).join("・")}</b></p>` : ""}
+        <button class="btn" data-scene="${esc(rec.id)}">会話を始める</button></article>` : ""}
+      <div class="tri">${panels.map(([k, l]) => `<button data-talk-panel="${k}" aria-expanded="${talkPanel === k}">${l}</button>`).join("")}</div>
+      ${panel ? `<div class="talk-panel">${panel}</div>` : ""}
+      <h2 class="sec-h">ほかの場面から選ぶ</h2>
+      <input id="scene-q" type="search" class="textin find" aria-label="場面を検索" placeholder="場面を検索" autocomplete="off" enterkeyhint="search">
+      <div class="fchips" role="group" aria-label="分野" id="scene-groups"></div>
+      <div id="scene-rows">${list.length ? "" : emptyCard("場面を読み込めませんでした", "ページを開き直してください。")}</div>
     </div>`;
+    $("scene-q").value = sceneQ;
+    $("scene-q").oninput = (e) => { sceneQ = e.target.value; sceneMax = SCENE_PAGE; renderSceneRows(); };
+    if (list.length) renderSceneRows();
     return;
   }
   const sc = talk.scene;
@@ -1183,10 +1377,18 @@ function toolsReviewHTML() {
     ? `<div class="row" style="margin-top:4px">${used.map((t) => `<span class="chip used">✓ ${esc(t.en)}</span>`).join("")}</div>`
     : `<p class="note" style="margin:4px 0 0">今回は使いませんでした。会話の画面の「🧰 聞き返し・つなぎの表現」から1つ選んで、次の会話で使ってみましょう。</p>`}${ch}</div>`;
 }
+/* 振り返りの一番上：何回通じたか（指摘より先に見せる。v0.37.0） */
+function understoodHTML() {
+  const u = S.talkUnderstood(talk.history);
+  if (!u.total) return "";
+  return `<div class="verdict ${u.ok * 2 >= u.total ? "ok" : "mid"}" role="status"><b>${u.total}回中${u.ok}回、通じました</b>
+    ${u.missed.length ? `<span>伝わりにくかった発言：${u.missed.slice(0, 3).map((x) => `「${esc(x)}」`).join("")}</span>` : `<span>すべて相手に伝わりました。</span>`}</div>`;
+}
 function renderTalkReview(v) {
   const r = talk.review, sc = talk.scene;
   v.innerHTML = `<article class="card talk">
     <div class="row between"><span class="chip">${esc(sc.emoji || "")} ${esc(sc.title)}・振り返り</span>${r.goal_reached ? '<span class="chip">🎉 目的達成</span>' : ""}</div>
+    ${understoodHTML()}
     ${r.summary_ja ? `<p style="margin:0">${esc(r.summary_ja)}</p>` : ""}
     ${(r.targets || []).length ? `<div><b class="note">使ってみたい表現</b><div class="row" style="margin-top:4px">${r.targets.map((t) => `<span class="chip ${(r.targets_used || []).includes(t) ? "used" : ""}">${(r.targets_used || []).includes(t) ? "✓" : "–"} ${esc(t)}</span>`).join("")}</div>
       ${(r.wordUpdates || []).length ? `<p class="note" style="margin:6px 0 0">単語帳に反映：${r.wordUpdates.map((u) => `${esc(u.word)} → ${u.used ? "使えたので次回を " + u.when + " に" : "次回を " + u.when + " に前倒し"}`).join("、")}</p>` : ""}</div>` : ""}
@@ -1339,6 +1541,7 @@ async function talkListen() {
     const challenge = myTalkTurns() === talk.challengeAt;
     const r = await talkApi({ action: "turn", ...(challenge ? { challenge: true } : {}) });
     if (!talk) return;
+    if (typeof r.understood === "boolean") talk.history[talk.history.length - 1].understood = r.understood; // 通じたか（振り返りで数える）
     talk.history.push({ who: "ai", text: r.reply, ja: r.reply_ja || "", shown: false, help: r.help_ja || "", ...(challenge ? { challenge: true } : {}) });
     talk.hint = null; // 発言が相手に届いたら、使ったヒントは片付ける
     talk.goalReached = talk.goalReached || !!r.goal_reached;
@@ -1371,17 +1574,259 @@ async function talkReview() {
     talk.review.wordUpdates = applyTalkToWords(r);
     const today = S.ymd();
     if (!st().talkLog || st().talkLog.date !== today) st().talkLog = { date: today, count: 0 };
-    st().talkLog.count++; saveSettings();
+    st().talkLog.count++;
+    st().scenePlayed = S.markPlayed(st().scenePlayed, talk.scene.id, today); // おすすめで、まだ話していない場面を先に出すため
+    saveSettings();
     { const ts = talkStats(), h = habit(); h.totals = h.totals || {}; h.totals.tools = (h.totals.tools || 0) + ts.tools; if (ts.clarify) h.totals.clarify = (h.totals.clarify || 0) + 1; }
     habitTick("t");
   } catch (e) {}
   finally { if (talk) { talk.waiting = false; renderTalk(); } }
 }
 
+/* ================= 持ちネタ（Phase 2e、v0.33.0） =================
+   自己紹介・仕事など、会話でよく聞かれる6つの話題。日本語メモ → AI が30〜60秒の台本 → シャドーイング（フレーズ帳に入れる）
+   → 相手の問いかけを聞いて、台本なしで話す → AI が台本と比べて指摘。
+   話題の一覧は API（api/src/story.js）が /api/state で返す。記録は Table の story（話した英文そのものは保存しない）。
+   録音は端末のメモリにだけ置き、文字にした英文だけを API に送る */
+const STORY_MAX_SEC = 90;
+let story = null; // { id, memo, editing, busy, listening, result, pcm, showKeys, showJa }
+let stOpen = true; // 持ちネタの一覧の開閉（描き直しても保つ）
+const storyTopics = () => data.storyTopics || [];
+const storyRec = (id) => (data.stories || []).find((x) => x.id === id) || null;
+const storyScene = (t) => `持ちネタ：${t.title}`;
+const STORY_GRADE = { great: ["◎", "よく言えました"], ok: ["○", "伝わります"], retry: ["✕", "もう一度"] };
+function storyListHTML() {
+  const ts = storyTopics();
+  if (!ts.length) return "";
+  const made = ts.filter((t) => { const r = storyRec(t.id); return r && r.script; }).length;
+  return `<details class="card phrasebook" id="storybook" ${stOpen ? "open" : ""}><summary><b>🎤 持ちネタ</b> <span class="note">台本 ${made}/${ts.length}</span></summary>
+    <p class="note" style="margin:8px 0">よく聞かれる話題を、台本なしで30〜60秒話せるようにします。日本語のメモから台本を作り、シャドーイングで覚えてから、相手の問いかけに答えます。</p>
+    <div class="scene-list">${ts.map((t) => {
+      const r = storyRec(t.id), last = r && r.tries && r.tries[0];
+      const status = !r || !r.script ? "まだ台本がありません" : last ? `${STORY_GRADE[last.grade] ? STORY_GRADE[last.grade][0] : ""} 前回 ${S.ymd(Date.parse(last.at))}・${last.seconds || 0}秒（${r.tries.length}回）` : "台本あり・まだ話していません";
+      return `<button class="scene-btn" data-story="${esc(t.id)}"><span class="scene-emoji" aria-hidden="true">${esc(t.emoji)}</span><span class="grow"><b>${esc(t.title)}</b><span class="note" style="display:block">${esc(status)}</span></span></button>`;
+    }).join("")}</div></details>`;
+}
+function openStory(id) {
+  const t = storyTopics().find((x) => x.id === id); if (!t || micBusy()) return;
+  stopAudio(); showBanner("");
+  const r = storyRec(id);
+  story = { id, memo: (r && r.memo) || "", editing: !(r && r.script), busy: "", listening: false, result: null, pcm: null, showKeys: false, showJa: false };
+  renderTalk(); window.scrollTo(0, 0);
+}
+async function storyApi(body) {
+  try { return await api("story", { method: "POST", body: JSON.stringify({ topic: story.id, ...body }) }); }
+  catch (e) {
+    showBanner(e.status === 429 ? "今日の持ちネタの AI の上限に達しました。また明日どうぞ。" : e.status === 503 ? "AI の設定（FOUNDRY_ENDPOINT など）がないため、使えません。" : e.status === 502 ? "台本を作れませんでした。メモを少し詳しくして、もう一度試してください。" : "AI の応答を受け取れませんでした。もう一度試してください。");
+    throw e;
+  }
+}
+function storyKeep(item) {
+  if (!item) return;
+  data.stories = (data.stories || []).filter((x) => x.id !== item.id).concat(item);
+}
+async function storyMakeScript() {
+  if (!story || story.busy) return;
+  const memo = (($("story-memo") && $("story-memo").value) || story.memo).trim();
+  story.memo = memo;
+  if (memo.length < 10) { showBanner("メモをもう少し書いてください（10文字以上）。"); return; }
+  const r0 = storyRec(story.id);
+  if (r0 && r0.script && !confirm("台本を作り直しますか？（シャドーイングに入れた文はそのまま残ります）")) return;
+  story.busy = "script"; renderTalk();
+  try { const r = await storyApi({ action: "script", memo }); if (story) { storyKeep(r.item); story.editing = false; story.result = null; } }
+  catch (e) {}
+  finally { if (story) { story.busy = ""; renderTalk(); } }
+}
+async function storySaveMemo() {
+  if (!story) return;
+  const memo = (($("story-memo") && $("story-memo").value) || "").trim();
+  story.memo = memo;
+  try { const r = await storyApi({ action: "memo", memo }); storyKeep(r.item); showBanner("メモを保存しました。"); } catch (e) {}
+}
+/* 台本の文をフレーズ帳に入れる（シャドーイングに出る）。すでに入っている文は飛ばす */
+async function storyToShadow() {
+  const t = storyTopics().find((x) => x.id === story.id), r = storyRec(story.id);
+  if (!t || !r || !r.script || story.busy) return;
+  story.busy = "phrase"; renderTalk();
+  let n = 0, full = false;
+  for (const s of r.script) {
+    if (isSaved(s.en)) continue;
+    try { await addPhrase({ text: s.en, ja: s.ja, from: "story", scene: storyScene(t), sceneId: "story-" + t.id }); n++; }
+    catch (e) { if (e.status === 409) { full = true; break; } }
+  }
+  showBanner(full ? "フレーズ帳がいっぱいです（500件まで）。使わないものを削除してください。" : n ? `${n}文をシャドーイングに入れました（今日のシャドーイングの最後に出ます）。` : "台本の文はすべてシャドーイングに入っています。");
+  if (story) { story.busy = ""; renderTalk(); }
+  counts();
+}
+/* 台本を続けて読み上げる（1文ずつ、読み終わるのを待たずに順番に予約しないよう、文の長さから間をとる） */
+let storyPlayTimer = null;
+function storyPlayAll(rate) {
+  const r = storyRec(story && story.id); if (!r || !r.script) return;
+  stopStoryPlay(); stopAudio();
+  const list = r.script.map((s) => s.en);
+  const step = (i) => {
+    if (!story || i >= list.length) { storyPlayTimer = null; return; }
+    say(list[i], rate);
+    const sec = (list[i].split(/\s+/).length / (150 * rate)) * 60 + 0.9; // 1分150語の目安＋間
+    storyPlayTimer = setTimeout(() => step(i + 1), sec * 1000);
+  };
+  step(0);
+}
+function stopStoryPlay() { if (storyPlayTimer) { clearTimeout(storyPlayTimer); storyPlayTimer = null; } }
+
+/* 長く話す録音（最大90秒）を連続認識で文字にする。「■ 話し終わった」で止める。返り値 { text, seconds } */
+async function listenLong(onPhase) {
+  const SDK = window.SpeechSDK;
+  let recognizer = null, mic = null, push = null, timer = null, stopped = false;
+  const got = [];
+  listenPhase = "listen";
+  let doneFn = null, stopFn = null, errShown = false;
+  const done = new Promise((r) => (doneFn = r)), stoppedP = new Promise((r) => (stopFn = r));
+  const stop = () => {
+    if (stopped) return; stopped = true; stopFn();
+    try { mic && mic.close(); } catch (e) {}
+    try { push && push.close(); } catch (e) {} // 入力を閉じると、残りの音声を文字にしてからセッションが終わる
+    listenPhase = "text"; if (onPhase) onPhase();
+  };
+  listenStop = stop;
+  let out = { text: "", seconds: 0 };
+  try {
+    push = SDK.AudioInputStream.createPushStream(SDK.AudioStreamFormat.getWaveFormatPCM(16000, 16, 1));
+    mic = await openMic((buf) => { try { push.write(buf); } catch (e) {} }, updateMeter, STORY_MAX_SEC + 5);
+    abortRec = () => { try { mic.close(); push.close(); } catch (e) {} };
+    if (stopped) { try { mic.close(); push.close(); } catch (e) {} }
+    const tk = await speechToken();
+    const cfg = SDK.SpeechConfig.fromAuthorizationToken(tk.token, tk.region);
+    cfg.speechRecognitionLanguage = "en-US";
+    cfg.setProperty(SDK.PropertyId.Speech_SegmentationSilenceTimeoutMs, "1500");
+    recognizer = new SDK.SpeechRecognizer(cfg, SDK.AudioConfig.fromStreamInput(push));
+    recognizer.recognized = (_, e) => { if (e.result.reason === SDK.ResultReason.RecognizedSpeech && e.result.text) got.push(e.result.text.trim()); };
+    recognizer.sessionStopped = () => doneFn();
+    recognizer.canceled = (_, e) => {
+      if (e && e.reason === SDK.CancellationReason.Error) { errShown = true; showBanner("聞き取れませんでした（" + (e.errorDetails || "") + "）"); if (/401|auth/i.test(e.errorDetails || "")) tokenCache = null; }
+      doneFn();
+    };
+    timer = setTimeout(stop, STORY_MAX_SEC * 1000);
+    await new Promise((resolve, reject) => recognizer.startContinuousRecognitionAsync(resolve, reject));
+    // 止めたあと、残りの音声が文字になってセッションが終わるのを待つ（終わらなければ 10 秒で打ち切る）
+    await Promise.race([done, stoppedP.then(() => sleep(10000))]);
+  } catch (e) {
+    stop(); errShown = true;
+    if (e && e.message === "mic_stall") showBanner(MIC_STALL_MSG);
+    else showBanner(/Permission|NotAllowed/i.test(String(e)) ? "マイクの使用を許可してください。" : "聞き取れませんでした。もう一度試してください。");
+  } finally {
+    clearTimeout(timer);
+    try { recognizer && (await Promise.race([new Promise((r) => recognizer.stopContinuousRecognitionAsync(r, r)), sleep(3000)])); } catch (e) {}
+    abortRec = null; listenStop = null; listenPhase = "";
+    if (mic) { lastPeak = mic.peak; lastMaxDb = mic.maxDb; lastStats = micStats(mic); }
+    const pcm = keepPcm(mic);
+    out = { text: got.join(" ").trim(), seconds: pcm ? Math.round(pcm.length / 16000) : 0, pcm };
+    if (!out.text && !errShown) showBanner(mic && mic.maxDb < OK_DB ? `声が小さかったようです（最大 ${mic.maxDb.toFixed(0)}dB）。マイクに近づくか、「マイクの感度」を上げてもう一度話してください。` : "聞き取れませんでした。もう一度話してください。");
+    try { mic && mic.close(); } catch (e) {}
+    try { push && push.close(); } catch (e) {}
+    try { recognizer && recognizer.close(); } catch (e) {}
+    setAudioSession("playback");
+  }
+  return out;
+}
+async function storySpeak() {
+  if (!story || micBusy() || story.busy) return;
+  if (!window.SpeechSDK) { showBanner("音声認識の部品を読み込めていません。ページを開き直してください。"); return; }
+  stopStoryPlay(); stopAudio(); unlockAudio();
+  if (!audioCtx) { showBanner("このブラウザでは録音できません。"); return; }
+  story.listening = true; story.result = null; story.pcm = null; showBanner(""); renderTalk();
+  const started = Date.now();
+  const heard = await listenLong(() => story && renderTalk());
+  if (!story) return;
+  story.listening = false;
+  if (!heard.text) { renderTalk(); return; }
+  story.pcm = heard.pcm || null;
+  story.busy = "check"; story.spoken = heard.text; renderTalk();
+  try {
+    const seconds = heard.seconds || Math.round((Date.now() - started) / 1000);
+    const r = await storyApi({ action: "check", spoken: heard.text, seconds });
+    if (!story) return;
+    storyKeep(r.item);
+    story.result = r.result;
+    habitTick("t"); // 話す練習として、今日の「会話」のリングに数える
+  } catch (e) {}
+  finally { if (story) { story.busy = ""; renderTalk(); } }
+}
+function storyResultHTML(t, res) {
+  const g = STORY_GRADE[res.grade] || STORY_GRADE.ok;
+  const li = (a, mark) => a.map((x) => `<li>${mark} ${esc(x)}</li>`).join("");
+  return `<article class="card" style="gap:8px" aria-live="polite">
+    <div class="row between"><h2 style="margin:0;font-size:18px">${g[0]} ${g[1]}</h2><span class="note">${res.seconds || 0}秒・${res.words}語${res.wpm ? `・1分あたり ${res.wpm}語` : ""}</span></div>
+    ${story.pcm ? `<div class="row"><button class="btn" id="story-mine">🎧 自分の声を聞く</button></div>` : ""}
+    ${story.spoken ? `<details><summary class="note">聞き取った内容</summary><p class="note" style="margin:4px 0 0">${esc(story.spoken)}</p></details>` : ""}
+    ${res.good ? `<p style="margin:0">👍 ${esc(res.good)}</p>` : ""}
+    ${res.covered.length || res.missed.length ? `<ul class="note" style="margin:0;padding-left:0;list-style:none">${li(res.covered, "✓")}${li(res.missed, "－ 言えなかった：")}</ul>` : ""}
+    ${res.fixes.length ? `<h3 class="scene-group">直すと良いところ</h3><div class="list">${res.fixes.map((f) => `<div class="li"><button class="iconbtn" data-say="${esc(f.better)}" aria-label="読み上げ">${SPK}</button>
+        <div class="grow">${f.said ? `<div class="m"><s>${esc(f.said)}</s></div>` : ""}<div class="s">${esc(f.better)}</div>${f.note ? `<div class="m">${esc(f.note)}</div>` : ""}</div>
+        ${isSaved(f.better) ? `<span class="note saved">✓ 保存済み</span>` : `<button class="linkbtn save-ph" data-phrase="${esc(f.better)}" data-ja="" data-before="${esc(f.said)}" data-from="story" data-scene="${esc(storyScene(t))}" data-scene-id="story-${esc(t.id)}">＋保存</button>`}</div>`).join("")}</div>` : ""}
+    ${res.tip ? `<p class="note" style="margin:0">💡 次は：${esc(res.tip)}</p>` : ""}
+    ${res.better ? `<details><summary class="note">自分の言ったことを自然に言い直すと</summary><div class="row" style="margin-top:6px;align-items:flex-start"><button class="iconbtn" data-say="${esc(res.better)}" aria-label="読み上げ">${SPK}</button><p style="margin:0" class="grow">${esc(res.better)}</p></div></details>` : ""}
+  </article>`;
+}
+function renderStory(v) {
+  const t = storyTopics().find((x) => x.id === story.id);
+  if (!t) { story = null; return renderTalk(); }
+  const r = storyRec(t.id) || {};
+  const script = r.script || [];
+  const inShadow = script.filter((s) => isSaved(s.en)).length;
+  const busy = story.busy, listening = story.listening;
+  const memoCard = `<article class="card" style="gap:8px">
+      <h3 style="margin:0">① 話す内容のメモ（日本語）</h3>
+      <p class="note" style="margin:0">例：${esc(t.hint)}。メモにないことは台本に入りません（AI が話を作らないようにしています）。</p>
+      <textarea id="story-memo" class="textin" rows="6" maxlength="800" placeholder="${esc(t.hint)}" ${busy ? "disabled" : ""}>${esc(story.memo)}</textarea>
+      <div class="row"><button class="btn primary" id="story-make" ${busy ? "disabled" : ""}>${busy === "script" ? '<span class="spin" aria-hidden="true"></span>台本を作っています…' : script.length ? "台本を作り直す" : "台本を作る"}</button>
+        <button class="btn" id="story-memo-save" ${busy ? "disabled" : ""}>メモだけ保存</button></div></article>`;
+  const scriptCard = script.length ? `<article class="card" style="gap:8px">
+      <div class="row between"><h3 style="margin:0">② 台本（${script.length}文）</h3><button class="linkbtn" id="story-ja">${story.showJa ? "訳を隠す" : "訳を見る"}</button></div>
+      <div class="row"><button class="btn" id="story-play">${SPK}全部聞く</button><button class="btn" id="story-play-slow">${SLOW}ゆっくり</button></div>
+      <div class="list">${script.map((s) => `<div class="li"><button class="iconbtn" data-say="${esc(s.en)}" aria-label="読み上げ">${SPK}</button><div class="grow"><div class="s">${esc(s.en)}</div>${story.showJa && s.ja ? `<div class="m">${esc(s.ja)}</div>` : ""}</div></div>`).join("")}</div>
+      <button class="btn ${inShadow < script.length ? "primary" : ""}" id="story-shadow" ${busy || inShadow >= script.length ? "disabled" : ""}>${busy === "phrase" ? "入れています…" : inShadow >= script.length ? "✓ すべてシャドーイングに入っています" : `シャドーイングに入れる（${script.length - inShadow}文）`}</button>
+      <p class="note" style="margin:0">シャドーイングで何日か練習して、台本を見なくても言えそうになったら ③ に進みます。</p>
+      ${story.editing ? "" : `<details><summary class="note">メモを見る・台本を作り直す</summary><div style="margin-top:6px">${memoCard}</div></details>`}
+    </article>` : "";
+  const speakCard = script.length ? `<article class="card" style="gap:8px">
+      <h3 style="margin:0">③ 台本なしで話す</h3>
+      <p class="note" style="margin:0">相手の問いかけを聞いて、台本を見ずに答えます（最大${STORY_MAX_SEC}秒）。台本どおりでなくても、自分の言葉で同じ内容が言えれば十分です。</p>
+      <div class="row"><button class="btn" data-say="${esc(t.cue)}">${SPK}問いかけを聞く</button>
+        ${r.keys && r.keys.length ? `<button class="linkbtn" id="story-keys">${story.showKeys ? "手がかりを隠す" : "手がかりを見る"}</button>` : ""}</div>
+      ${story.showKeys && r.keys ? `<p class="note targets" style="margin:0">手がかり：${r.keys.map((k) => `<b>${esc(k)}</b>`).join(" / ")}</p>` : ""}
+      ${listening ? listenBtn("story-rec", `話し終わったら「■ 話し終わった」を押してください（${STORY_MAX_SEC}秒で自動で止まります）`).replace("（5秒黙ると自動でも止まります）", "")
+        : `<button class="btn primary" id="story-rec" ${busy ? "disabled" : ""}>${busy === "check" ? '<span class="spin" aria-hidden="true"></span>台本と比べています…' : `${MIC}話す`}</button>`}
+      ${listening ? `<div class="meter" role="img" aria-label="マイクの音量。縦線を超えれば十分です"><i id="mic-level"></i></div><p class="note" id="mic-label" style="margin:-8px 0 0">マイクを準備しています…</p>` : ""}
+    </article>` : "";
+  const tries = (r.tries || []).slice(0, 5);
+  v.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">
+    <article class="card" style="gap:6px"><div class="row between"><span class="chip">${esc(t.emoji)} ${esc(t.title)}</span><button class="linkbtn" id="story-back">戻る</button></div>
+      <p class="note" style="margin:0">問いかけ：${esc(t.cue)}</p></article>
+    ${story.result ? storyResultHTML(t, story.result) : ""}
+    ${script.length ? "" : memoCard}
+    ${scriptCard}
+    ${speakCard}
+    ${tries.length ? `<article class="card" style="gap:4px"><h3 style="margin:0">これまでの記録</h3>${tries.map((x) => `<p class="note" style="margin:0">${S.ymd(Date.parse(x.at))}　${(STORY_GRADE[x.grade] || STORY_GRADE.ok)[0]}　${x.seconds || 0}秒・${x.words}語${x.missed && x.missed.length ? `　言えなかった ${x.missed.length}点` : ""}</p>`).join("")}</article>` : ""}
+  </div>`;
+  const on = (id, fn) => { if ($(id)) $(id).onclick = fn; };
+  on("story-back", () => { if (story.listening || story.busy) return; stopStoryPlay(); stopAudio(); story = null; renderTalk(); });
+  on("story-make", storyMakeScript);
+  on("story-memo-save", storySaveMemo);
+  if ($("story-memo")) $("story-memo").oninput = (e) => { story.memo = e.target.value; };
+  on("story-ja", () => { story.showJa = !story.showJa; renderTalk(); });
+  on("story-keys", () => { story.showKeys = !story.showKeys; renderTalk(); });
+  on("story-play", () => storyPlayAll(0.9));
+  on("story-play-slow", () => storyPlayAll(0.7));
+  on("story-shadow", storyToShadow);
+  on("story-mine", () => playMine(story.pcm));
+  on("story-rec", () => (story.listening ? listenStop && listenStop() : storySpeak()));
+}
+
 /* ================= フレーズ帳（Phase 2b） =================
    会話の振り返り（覚えたいフレーズ・言い換え）、場面の「使えるフレーズ」、日本語ヒントから保存する。
    保存した表現はシャドーイングの会話文として出題する（間隔反復と発音評価をそのまま使う） */
-let pbOpen = false, tbOpen = false; // フレーズ帳・会話の道具の開閉（描き直しても保つ）
+let pbOpen = false; // フレーズ帳の開閉（描き直しても保つ）
 const normEn = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 function phraseToSentence(p) {
   return { id: p.id, text: p.text, ja: p.ja || "", before: p.before || "", scene: p.scene || "フレーズ帳", category: "conversation", focus: [], source: "フレーズ帳", order: -1, phrase: true };
@@ -1422,17 +1867,22 @@ function toolsListHTML() {
     return `<div class="li"><button class="iconbtn" data-say="${esc(say)}" aria-label="読み上げ">${SPK}</button><div class="grow"><div class="s">${esc(t.en)}</div><div class="m">${esc(t.ja)}</div></div>${t.en.includes("...") ? "" : saveBtn(t.en, t.ja, "tools", "", TOOLS_SCENE)}</div>`;
   }).join("")}</div>`).join("");
 }
+/* フレーズ帳に1件保存し、今日のシャドーイングの最後に足す。同じ表現がすでにあれば、それを返す */
+async function addPhrase(body) {
+  const r = await api("phrase", { method: "POST", body: JSON.stringify(body) });
+  if (r && r.item && !data.phrases.some((p) => p.id === r.item.id)) {
+    data.phrases.push(r.item);
+    const s = phraseToSentence(r.item);
+    data.sentences.push(s);
+    if (!data.cards.sentence[s.id]) { if (sCur) sQueue.push(s); else sCur = s; } // 今日のシャドーイングの最後に足す
+  }
+  return r && r.item;
+}
 async function savePhrase(btn) {
   btn.disabled = true;
   try {
-    const sc = btn.dataset.scene ? { title: btn.dataset.scene, id: "tools" } : talk && talk.scene;
-    const r = await api("phrase", { method: "POST", body: JSON.stringify({ text: btn.dataset.phrase, ja: btn.dataset.ja, before: btn.dataset.before || "", from: btn.dataset.from, scene: sc ? sc.title : "", sceneId: sc ? sc.id : "" }) });
-    if (r && r.item && !data.phrases.some((p) => p.id === r.item.id)) {
-      data.phrases.push(r.item);
-      const s = phraseToSentence(r.item);
-      data.sentences.push(s);
-      if (!data.cards.sentence[s.id]) { if (sCur) sQueue.push(s); else sCur = s; } // 今日のシャドーイングの最後に足す
-    }
+    const sc = btn.dataset.scene ? { title: btn.dataset.scene, id: btn.dataset.sceneId || "tools" } : talk && talk.scene;
+    await addPhrase({ text: btn.dataset.phrase, ja: btn.dataset.ja, before: btn.dataset.before || "", from: btn.dataset.from, scene: sc ? sc.title : "", sceneId: sc ? sc.id : "" });
     showBanner("フレーズ帳に保存しました。シャドーイングで練習できます。");
   } catch (e) {
     showBanner(e.status === 409 ? "フレーズ帳がいっぱいです（500件まで）。使わないものを削除してください。" : "保存できませんでした。もう一度試してください。");
@@ -1447,11 +1897,46 @@ async function deletePhrase(id) {
     data.phrases = data.phrases.filter((x) => x.id !== id);
     data.sentences = data.sentences.filter((x) => x.id !== id);
     sQueue = sQueue.filter((x) => x.id !== id);
-    if (sCur && sCur.id === id) { sCur = sQueue.shift() || null; sResult = null; sBest = null; }
+    if (sCur && sCur.id === id) { sCur = sQueue.shift() || null; sResult = null; resetBest(); }
     delete data.cards.sentence[id];
   } catch (e) { showBanner("削除できませんでした。もう一度試してください。"); }
   renderTalk(); counts();
 }
+/* フレーズ帳の英文・訳を直す（v0.36.0）。フレーズ帳の一覧と、シャドーイングでそのフレーズが出たときに開く。
+   練習の記録はそのまま残す。つなぎ言葉（uh・um など）は API 側で取り除く */
+let phEditId = "";
+function openPhraseEdit(id) {
+  const p = data.phrases.find((x) => x.id === id); if (!p) return;
+  phEditId = id;
+  $("ph-edit-text").value = p.text; $("ph-edit-ja").value = p.ja || "";
+  $("ph-edit-err").hidden = true; $("ph-edit-save").disabled = false;
+  $("ph-edit").showModal();
+}
+$("ph-edit-form").addEventListener("submit", async (e) => {
+  if (e.submitter && e.submitter.value !== "save") return; // やめる → そのまま閉じる
+  e.preventDefault();
+  const err = (t) => { $("ph-edit-err").textContent = t; $("ph-edit-err").hidden = false; };
+  const text = $("ph-edit-text").value.trim(), ja = $("ph-edit-ja").value.trim();
+  const n = text.split(/\s+/).filter(Boolean).length;
+  if (!/[a-z]/i.test(text) || /[぀-ヿ一-鿿]/.test(text)) return err("英文を入力してください。");
+  if (n < 2 || n > 30) return err("英文は2〜30語にしてください。");
+  if (ja && !/[぀-ヿ一-鿿]/.test(ja)) return err("訳は日本語で入力してください（空でもかまいません）。");
+  const save = $("ph-edit-save"); save.disabled = true;
+  try {
+    const r = await api("phrase/" + encodeURIComponent(phEditId), { method: "PATCH", body: JSON.stringify({ action: "edit", text, ja }) });
+    const item = r && r.item; if (!item) throw new Error("no item");
+    const p = data.phrases.find((x) => x.id === item.id); if (p) Object.assign(p, item);
+    const curChanged = sCur && sCur.id === item.id && sCur.text !== item.text;
+    for (const x of [...data.sentences, ...sQueue, sCur]) if (x && x.id === item.id) { x.text = item.text; x.ja = item.ja || ""; }
+    if (curChanged) { sResult = null; resetBest(); } // 前の英文の結果は消す（練習の記録は残す）
+    $("ph-edit").close();
+    showBanner("フレーズを直しました。");
+  } catch (e2) {
+    save.disabled = false;
+    return err(e2.status === 409 ? "同じ英文がすでにフレーズ帳にあります。" : e2.status === 400 ? "英文を確かめてください（2〜30語、英語だけ）。" : "保存できませんでした。もう一度試してください。");
+  }
+  renderTalk(); if (currentTab() === "shadow") renderShadow(); counts();
+});
 function phrasebookHTML() {
   const ps = data.phrases || [];
   const scenesOf = [...new Set(ps.map((p) => p.scene || "フレーズ帳"))];
@@ -1460,7 +1945,7 @@ function phrasebookHTML() {
       const c = data.cards.sentence[p.id];
       return `<div class="li"><button class="iconbtn" data-say="${esc(p.text)}" aria-label="読み上げ">${SPK}</button>
         <div class="grow"><div class="s">${esc(p.text)}</div>${p.ja ? `<div class="m">${esc(p.ja)}</div>` : ""}<div class="m">${c ? (c.best != null ? `最高 ${c.best} 点・` : "") + "次回 " + S.ymd(c.due) : "まだ練習していません"}</div></div>
-        <button class="linkbtn" data-del-phrase="${esc(p.id)}" aria-label="削除">削除</button></div>`; }).join("")}</div>`).join("")
+        <button class="linkbtn" data-edit-phrase="${esc(p.id)}" aria-label="直す">直す</button><button class="linkbtn" data-del-phrase="${esc(p.id)}" aria-label="削除">削除</button></div>`; }).join("")}</div>`).join("")
       : `<p class="note" style="margin:8px 0 0">会話の振り返りや「使えるフレーズ」の「＋保存」で、ここに集まります。保存した表現はシャドーイングにも出てきます。</p>`}
   </details>`;
 }
@@ -1704,7 +2189,7 @@ function renderSounds() {
   const known = new Set(data.sentences.map((x) => x.id));
   let h = `<div style="display:flex;flex-direction:column;gap:12px">
     <article class="card" style="gap:6px"><h2 style="margin:0;font-size:18px">🔤 苦手な音</h2>
-      <p class="note" style="margin:0">直近2か月のシャドーイングの記録（${sounds.total}回の録音）から、平均点の低い音を出しています。5回以上出てきた音だけが対象です。</p></article>`;
+      <p class="note" style="margin:0">直近2か月のシャドーイングの記録（${sounds.total}回の録音）から、平均点の低い音を出しています。5回以上出てきた音だけが対象です。</p></article>${sounds.list.length ? `<div class="mo-sticky">${mouthHTML()}</div>` : ""}`;
   if (sounds.error) h += emptyCard("記録を読み込めませんでした", "時間をおいてもう一度開いてください。");
   else if (!sounds.list.length) h += emptyCard("まだ記録が足りません", "シャドーイングで録音を続けると、音ごとの点数が集まります。");
   sounds.list.forEach((x, i) => {
@@ -1712,7 +2197,7 @@ function renderSounds() {
     h += `<article class="card sound">
       <div class="row between"><span class="ipa big">/${esc(x.ph)}/</span><span class="chip ${x.avg < 60 ? "ng" : x.avg < 80 ? "mid" : ""}">平均 ${x.avg}点・${x.n}回</span></div>
       <p style="margin:0">${esc(x.tip)}</p>
-      ${guideHTML(x.guide)}
+      ${guideHTML(x.guide, { ph: S.normPh(x.ph) })}
       <div><p class="note" style="margin:0 0 4px">つまずいた単語（押すとゆっくり読み上げ）</p>
         <div class="row">${x.words.map((w) => `<button class="btn sm" data-say="${esc(w.w)}" data-rate="0.55">${SLOW}${esc(w.w)} <span class="note">${w.avg}点</span></button>`).join("")}</div></div>
       ${sents.length ? `<button class="btn primary" data-sound-practice="${i}">この音を含む文をシャドーイングで練習（${Math.min(5, sents.length)}文）</button>` : ""}
@@ -1732,7 +2217,7 @@ function practiceSound(x) {
   const rest = sQueue.filter((y) => !ids.has(y.id));
   if (sCur && !ids.has(sCur.id) && !sResult) rest.unshift(sCur); // 練習中でなければ、今の文は後ろに回す
   sQueue = [...pick, ...rest];
-  if (!sCur || !sResult) { sCur = sQueue.shift(); sBest = null; sBestNg = 0; openWord = -1; }
+  if (!sCur || !sResult) { sCur = sQueue.shift(); resetBest(); openWord = -1; }
   showBanner(`苦手な音 /${x.ph}/ を含む文を ${pick.length} 文、今日のシャドーイングの先頭に入れました。`);
   tab("shadow");
 }
@@ -1759,12 +2244,13 @@ function renderQuizMenu() {
   const wres = (st().weekly || {})[S.weekStart()], wn = Math.min(10, composeItems().length);
   const ret = S.retentionSummary(st().retention || {}, 4);
   const KIND = { word: "単語", sentence: "シャドーイング", compose: "瞬間作文", dict: "ディクテーション" };
+  const tr = todayRings(), wl = tr.w.total - tr.w.done, sl = tr.s.total - tr.s.done;
   v.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">
-    <article class="card retention" style="gap:6px">
-      <div class="row between"><b>📈 定着率（直近4週）</b><span class="big">${ret.total.rate == null ? "—" : ret.total.rate + "%"}</span></div>
-      <p class="note" style="margin:0">7日以上あけた復習で、覚えていた割合です。${ret.total.n ? `（${ret.total.n}回）` : "復習の間隔が7日を超えると集まり始めます。"}</p>
-      ${ret.total.n ? `<div class="row" style="flex-wrap:wrap;gap:6px">${Object.entries(KIND).filter(([k]) => ret.kinds[k]).map(([k, l]) => `<span class="chip">${l} ${ret.kinds[k].rate}%（${ret.kinds[k].n}）</span>`).join("")}</div>` : ""}
-    </article>
+    <div class="bigtwo">
+      <button class="big-w" data-today-go="study"><span><b>単語</b><small>聞く・選ぶ・言う</small></span><span>${wl > 0 ? `<i>${wl}</i> 語残り` : "今日は済み"}</span></button>
+      <button class="big-s" data-today-go="shadow"><span><b>シャドーイング</b><small>まねして話す</small></span><span>${sl > 0 ? `<i>${sl}</i> 文残り` : "今日は済み"}</span></button>
+    </div>
+    <h3 class="scene-group">時間があれば</h3>
     <button class="scene-btn" data-practice="weekly"${wn ? "" : " disabled"}><span class="scene-emoji" aria-hidden="true">📅</span>
       <span class="grow"><b>今週のまとめ</b><span class="note" style="display:block">${wres ? `今週は済み（◎ ${wres.correct}・○ ${wres.ok}・✕ ${wres.wrong}）。もう一度もできます` : wn ? `今週覚えた単語・フレーズ・文から${wn}問（日本語 → 英語）。週に1回どうぞ` : "単語帳やシャドーイングで覚えると出題できます"}</span></span></button>
     <h3 class="scene-group">思い出して使う</h3>
@@ -1780,7 +2266,12 @@ function renderQuizMenu() {
     <div class="modes">
       <button class="mode all" data-mode="mix"><span class="t">おまかせ</span><span class="d">4種類をまぜて出題</span></button>
       ${Object.entries(MODES).map(([k, m]) => `<button class="mode" data-mode="${k}"><span class="t">${m.t}</span><span class="d">${m.d}</span></button>`).join("")}
-    </div>` : `<p class="note" style="margin:0">まだ単語がありません。「設定」タブの「データ管理」から初期データを取り込んでください。</p>`}
+    </div>` : `<p class="note" style="margin:0">まだ単語がありません。「設定」の「データ管理」から初期データを取り込んでください。</p>`}
+    <article class="card retention" style="gap:6px">
+      <div class="row between"><b>📈 定着率（直近4週）</b><span class="big">${ret.total.rate == null ? "—" : ret.total.rate + "%"}</span></div>
+      <p class="note" style="margin:0">7日以上あけた復習で、覚えていた割合です。${ret.total.n ? `（${ret.total.n}回）` : "復習の間隔が7日を超えると集まり始めます。"}</p>
+      ${ret.total.n ? `<div class="row" style="flex-wrap:wrap;gap:6px">${Object.entries(KIND).filter(([k]) => ret.kinds[k]).map(([k, l]) => `<span class="chip">${l} ${ret.kinds[k].rate}%（${ret.kinds[k].n}）</span>`).join("")}</div>` : ""}
+    </article>
     ${q.total ? `<p class="note">これまでの正答率 ${Math.round((q.correct / q.total) * 100)}%（${q.total}問）</p>` : ""}
   </div>`;
 }
@@ -1899,34 +2390,58 @@ function renderResult() {
 }
 
 /* ================= 一覧と設定 ================= */
-let listMode = "words", listCat = "all";
+/* 一覧（v0.39.0）：検索・覚え具合・種類でしぼり込む。検索欄は描き直さない（日本語の変換中に入力が切れないように） */
+const LIST_PAGE = 50;
+let listMode = "words", listCat = "all", listStatus = "all", listQ = "", listMax = LIST_PAGE, listOpen = null;
+const LIST_STATUS = { words: { weak: "苦手", learn: "学習中", done: "定着", new: "未学習" }, sentences: { weak: "苦手", learn: "あと少し", done: "良い", new: "未練習" } };
+const LIST_CATS = { words: [["all", "すべての種類"], ["tech", "技術"], ["general", "一般"]], sentences: [["all", "すべての種類"], ["conference", "セッション"], ["conversation", "会話"]] };
 function renderList() {
-  const v = $("view-list"), t = S.startOfDay();
-  const seg = (name, opts, cur) => `<div class="seg" role="group">${opts.map(([k, l]) => `<button data-${name}="${k}" aria-pressed="${k === cur}">${l}</button>`).join("")}</div>`;
-  let rows = "";
-  if (listMode === "words") {
-    const ws = data.words.filter((w) => listCat === "all" || w.category === listCat);
-    rows = ws.map((w) => {
-      const s = data.cards.word[w.id];
-      const [cls, lab] = !s ? ["new", "未学習"] : s.interval >= 21 ? ["done", "定着"] : ["learn", "学習中"];
-      const due = s ? (s.due <= t ? "今日" : fmtNext(Math.round((s.due - t) / S.DAY))) : "";
-      return `<div class="li"><button class="iconbtn" data-say="${esc(w.word)}" aria-label="${esc(w.word)} の発音">${SPK}</button>
-        <div class="grow"><div class="w">${esc(w.word)}</div><div class="m">${esc(w.meaning)}${due ? " · 次回 " + due : ""}</div></div><span class="st ${cls}">${lab}</span></div>`;
-    }).join("");
-  } else {
-    const ss = data.sentences.filter((s) => listCat === "all" || (listCat === "tech" ? s.category === "conference" : s.category === "conversation"));
-    rows = ss.map((s) => {
-      const c = data.cards.sentence[s.id];
-      const [cls, lab] = !c ? ["new", "未練習"] : c.best >= 90 ? ["done", c.best + "点"] : ["learn", (c.best ?? 0) + "点"];
-      return `<div class="li"><button class="iconbtn" data-say="${esc(s.text)}" aria-label="読み上げ">${SPK}</button>
-        <div class="grow"><div class="s">${esc(s.text)}</div><div class="m">${esc(s.scene || "")} · ${esc(s.ja)}</div></div><span class="st ${cls}">${lab}</span></div>`;
-    }).join("");
+  const v = $("view-list");
+  if (!$("list-q")) {
+    v.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">
+      <div class="seg big" role="group" aria-label="表示する記録" id="list-mode"></div>
+      <div id="list-log" hidden></div>
+      <div class="list-find">
+        <input id="list-q" type="search" class="textin" aria-label="単語と文を検索" placeholder="英語でも日本語でも検索" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+      </div>
+      <div class="fchips" role="group" aria-label="覚え具合でしぼり込む" id="list-status"></div>
+      <div class="row between"><span class="note" id="list-count" role="status"></span><select id="list-cat" aria-label="種類"></select></div>
+      <div id="list-rows"></div>
+    </div>`;
+    $("list-q").value = listQ;
+    $("list-q").oninput = (e) => { listQ = e.target.value; listMax = LIST_PAGE; listOpen = null; renderListRows(); };
+    $("list-cat").onchange = (e) => { listCat = e.target.value; listMax = LIST_PAGE; renderListRows(); };
   }
-  v.innerHTML = `<div style="display:flex;flex-direction:column;gap:12px">
-    ${seg("lm", [["words", "単語"], ["sentences", "文"]], listMode)}
-    ${seg("lc", [["all", "すべて"], ["tech", listMode === "words" ? "技術" : "セッション"], ["general", listMode === "words" ? "一般" : "会話"]], listCat)}
-    <div class="list">${rows || '<div class="li"><span class="note">まだありません</span></div>'}</div>
-  </div>`;
+  $("list-mode").innerHTML = [["words", "単語"], ["sentences", "文"], ["log", "あゆみ"]].map(([k, l]) => `<button data-lm="${k}" aria-pressed="${k === listMode}">${l}</button>`).join("");
+  const log = listMode === "log";
+  $("list-log").hidden = !log;
+  $("list-log").parentElement.classList.toggle("log", log);
+  if (log) { renderLog(); return; }
+  $("list-log").innerHTML = "";
+  $("list-cat").innerHTML = LIST_CATS[listMode].map(([k, l]) => `<option value="${k}" ${k === listCat ? "selected" : ""}>${l}</option>`).join("");
+  renderListRows();
+}
+function renderListRows() {
+  const words = listMode === "words", kind = words ? "word" : "sentence", t = S.startOfDay(), lab = LIST_STATUS[listMode];
+  const r = S.listItems(kind, words ? data.words : data.sentences, data.cards[kind], { q: listQ, status: listStatus, category: listCat });
+  $("list-status").innerHTML = [["all", "すべて"], ...Object.entries(lab)].map(([k, l]) => `<button class="fchip" data-ls-status="${k}" aria-pressed="${k === listStatus}">${l} <small>${r.counts[k]}</small></button>`).join("");
+  $("list-count").textContent = `${r.rows.length}件${listQ.trim() ? "・近い順" : "・復習が近い順"}`;
+  const rows = r.rows.slice(0, listMax).map(({ item: x, card: c, status }) => {
+    const open = listOpen === x.id, due = c ? (c.due <= t ? "今日" : fmtNext(Math.round((c.due - t) / S.DAY))) : "";
+    const cls = status === "weak" ? "weak" : status === "learn" ? "learn" : status;
+    const say = words ? x.word : x.text;
+    return `<div class="li"><button class="iconbtn" data-say="${esc(say)}" aria-label="${words ? esc(x.word) + " の発音" : "読み上げ"}">${SPK}</button>
+      <button class="grow li-open" data-ls-open="${esc(x.id)}" aria-expanded="${open}"><span class="${words ? "w" : "s"}">${esc(say)}</span><span class="m">${esc(words ? x.meaning : x.ja || "")}</span></button>
+      <span class="li-st"><span class="st ${cls}">${lab[status]}</span>${due ? `<span class="m">${due}</span>` : ""}</span></div>
+      ${open ? `<div class="li-more">${words
+        ? `<div><span class="ipa" style="font-size:18px">${esc(x.ipa)}</span></div><div class="ex">${exHTML(x)}</div><div class="tr">${esc(x.translation)}</div>${(x.synonyms || []).length ? `<div class="note">類義語：${x.synonyms.map(esc).join("、")}</div>` : ""}<div><button class="btn sm" data-say="${esc(x.example)}">${SPK}例文</button></div>`
+        : `<div class="note">${esc(x.scene || "")}${c && c.best != null ? ` · 最高 ${c.best}点` : ""}</div><div><button class="btn sm" data-say="${esc(x.text)}" data-rate="0.7">${SLOW}ゆっくり</button></div>`}</div>` : ""}`;
+  }).join("");
+  const rest = r.rows.length - listMax;
+  $("list-rows").innerHTML = rows
+    ? `<div class="list">${rows}</div>${rest > 0 ? `<button class="btn" id="list-next" style="width:100%;justify-content:center;margin-top:12px">さらに表示（残り${rest}件）</button>` : ""}`
+    : `<div class="list"><div class="li"><span class="note">${listQ.trim() || listStatus !== "all" || listCat !== "all" ? "見つかりませんでした。別の言葉で探すか、しぼり込みを「すべて」に戻してください。" : "まだありません"}</span></div></div>`;
+  if ($("list-next")) $("list-next").onclick = () => { listMax += LIST_PAGE; renderListRows(); };
 }
 /* ---------- Azure の費用（v0.29.0） ----------
    GitHub Actions「Cost report」が1日1回 Cost Management から読んだ値（Table の cost/latest）を出すだけ。アプリは課金 API を呼ばない */
@@ -2079,7 +2594,7 @@ async function checkTemplate(force) {
   const nw = tplNewer();
   // 新しい版を見つけたら一度だけお知らせ（同じ版では二度出さない）
   if (nw.length && tplInfo.seen !== nw[0].v) {
-    showBanner(`テンプレートに新しい版 v${nw[0].v} があります（いまは v${APP_VERSION}）。取り込み方は「設定」タブの「テンプレートの更新」にあります。`);
+    showBanner(`テンプレートに新しい版 v${nw[0].v} があります（いまは v${APP_VERSION}）。取り込み方は「設定」の「テンプレートの更新」にあります。`);
     tplInfo.seen = nw[0].v; tplSave(tplInfo);
   }
   rerenderPanels();
@@ -2261,7 +2776,7 @@ function openShareConsent(again) {
 }
 $("share-form").addEventListener("submit", (e) => {
   const v = e.submitter && e.submitter.value;
-  if (v === "yes") { st().shareFeedback = true; showBanner("ありがとうございます！ 👎 やご意見を、作者にも届けます（設定は「設定」タブでいつでも変えられます）。"); }
+  if (v === "yes") { st().shareFeedback = true; showBanner("ありがとうございます！ 👎 やご意見を、作者にも届けます（設定は「設定」でいつでも変えられます）。"); }
   else if (v === "no") { st().shareFeedback = false; }
   st().shareAskedAt = new Date().toISOString();
   saveSettings();
@@ -2281,9 +2796,14 @@ function maybeAskShareAgain() {
 }
 
 /* ---------- タブとクリック ---------- */
+let curTab = "today", focusBack = "today";
+const FOCUS_TABS = ["study", "shadow"];
 const TABS = ["today", "study", "shadow", "talk", "quiz", "list", "settings"];
 function tab(which) {
-  for (const t of TABS) { $("tab-" + t).setAttribute("aria-selected", which === t); $("view-" + t).hidden = which !== t; }
+  // 単語・シャドーイングは、×で「始めた画面」（今日か練習）に戻る
+  if (FOCUS_TABS.includes(which) && !FOCUS_TABS.includes(curTab)) focusBack = curTab === "today" ? "today" : "quiz";
+  curTab = which;
+  for (const t of TABS) $("view-" + t).hidden = which !== t;
   if (which === "today") { if (/^今日の分を終えました/.test($("banner").textContent)) showBanner(""); renderToday(); }
   if (which === "list") renderList();
   if (which === "settings") renderSettings();
@@ -2293,25 +2813,90 @@ function tab(which) {
   else if (which === "quiz" && !quiz) renderQuizMenu();
   if (which === "shadow") renderShadow();
   if (which === "talk") renderTalk();
+  updateChrome();
 }
-TABS.forEach((t) => ($("tab-" + t).onclick = () => tab(t)));
+/* ---------- 下のタブ4つと、練習中の全画面（v0.40.0） ----------
+   画面（view）は今までの7つのまま。下のタブは 今日／練習／会話／記録、設定は右上の歯車。
+   単語・シャドーイングと、クイズ・瞬間作文・ディクテーション・苦手な音・会話・持ちネタの最中は、見出しとタブを隠す */
+document.querySelectorAll("[data-nav]").forEach((b) => (b.onclick = () => { showBanner(""); tab(b.dataset.nav); window.scrollTo(0, 0); }) /* 前の画面のお知らせは残さない */);
+/** いま全画面にするか。するなら { title, done, total }（total がなければ進み具合を出さない） */
+function focusInfo() {
+  if (!loaded) return null;
+  if (curTab === "study") { const r = todayRings().w; return { title: "単語", done: r.done, total: r.total, unit: "語" }; }
+  if (curTab === "shadow") { const r = todayRings().s; return { title: "シャドーイング", done: r.done, total: r.total, unit: "文" }; }
+  if (curTab === "quiz") {
+    if (sounds) return { title: "苦手な音" };
+    const run = (x, title) => { const left = (x.cur ? 1 : 0) + x.queue.length; return { title, done: x.done || 0, total: (x.done || 0) + left, unit: "問" }; };
+    if (dict) return run(dict, "ディクテーション");
+    if (comp) return run(comp, comp.mode === "weekly" ? "今週のまとめ" : "瞬間作文");
+    if (quiz) return { title: "単語クイズ", done: Math.min(quiz.i, quiz.qs.length), total: quiz.qs.length, unit: "問" };
+  }
+  if (curTab === "talk") {
+    if (talk) return talk.review ? { title: "振り返り" } : { title: "会話", done: myTalkTurns(), total: TALK_MAX, unit: "回" };
+    if (story) return { title: "持ちネタ" };
+  }
+  return null;
+}
+function updateChrome() {
+  if (!$("focusbar")) return;
+  const f = focusInfo(), d = new Date();
+  document.body.classList.toggle("focus", !!f);
+  $("top").hidden = !!f; $("bottomnav").hidden = !!f; $("focusbar").hidden = !f;
+  $("top-links").hidden = curTab !== "settings";
+  document.querySelectorAll("[data-nav]").forEach((b) => { if (b.dataset.nav === curTab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
+  $("page-title").textContent = { today: `${d.getMonth() + 1}月${d.getDate()}日（${"日月火水木金土"[d.getDay()]}）`, talk: "会話", list: "記録", settings: "設定" }[curTab] || "練習";
+  if (!f) return;
+  const has = f.total > 0, left = has ? Math.max(0, f.total - f.done) : 0;
+  $("focus-title").textContent = f.title;
+  $("focus-track").hidden = !has;
+  $("focus-fill").style.width = has ? Math.min(100, (f.done / f.total) * 100) + "%" : "0";
+  $("focus-rest").textContent = has ? (left ? `あと${left}${f.unit}` : "終わり") : "";
+}
+function closeFocus() {
+  if (micBusy()) { showBanner("録音中です。「■ 話し終わった」を押してから戻ってください。"); return; }
+  stopAudio();
+  if (curTab === "study" || curTab === "shadow") { tab(focusBack); window.scrollTo(0, 0); return; }
+  if (curTab === "quiz") {
+    if (quiz && !sounds && !dict && !comp && quiz.i > 0 && quiz.i < quiz.qs.length && !$("menu-quiz") && !confirm("クイズをやめますか？（ここまでの結果は表示されません）")) return;
+    sounds = null; dict = null; comp = null; renderQuizMenu();
+  } else if (curTab === "talk") {
+    if (talk && !talk.review) { $("talk-quit").click(); return; } // 途中なら確認してからやめる
+    if (talk) { talk = null; renderTalk(); } else if ($("story-back")) $("story-back").click();
+  }
+  window.scrollTo(0, 0);
+}
+$("focus-close").onclick = closeFocus;
+// 会話・練習は画面ごとの処理の中で描き直すので、中身が変わったら見出しも合わせる
+{ const mo = new MutationObserver(() => updateChrome()); TABS.forEach((t) => mo.observe($("view-" + t), { childList: true })); }
 
 document.addEventListener("click", (e) => {
   unlockAudio();
-  const s = e.target.closest("[data-say]"); if (s) { say(s.dataset.say, s.dataset.rate ? +s.dataset.rate : 0.9); return; }
+  const s = e.target.closest("[data-say]"); if (s) { say(s.dataset.say, s.dataset.rate ? +s.dataset.rate : 0.9, phStageFor(s)); return; }
+  const mp = e.target.closest("[data-mo-play]"); if (mp) { stopAudio(); playMotion(mp.closest("[data-mo-ph]")); return; }
+  const ms = e.target.closest("[data-mo-step]"); if (ms) {
+    stopAudio(); stopMotion();
+    const el = ms.closest("[data-mo-ph]"), i = +ms.dataset.moStep, x = M.phonemeMotion(el.dataset.moPh).steps[i];
+    drawPh(el, x.p, x, i); return;
+  }
   // ＋保存のボタンは data-scene（保存先の場面名）も持つので、場面のボタンより先に調べる（v0.33.0 で修正。以前は会話の道具を保存できなかった）
   const sp = e.target.closest("[data-phrase]"); if (sp) { savePhrase(sp); return; }
   const scb = e.target.closest("[data-scene]"); if (scb) { startTalk(scb.dataset.scene); return; }
+  const stb = e.target.closest("[data-story]"); if (stb) { openStory(stb.dataset.story); return; }
   const dp = e.target.closest("[data-del-phrase]"); if (dp) { deletePhrase(dp.dataset.delPhrase); return; }
+  const ep = e.target.closest("[data-edit-phrase]"); if (ep) { openPhraseEdit(ep.dataset.editPhrase); return; }
   const g = e.target.closest("[data-grade]"); if (g) { gradeWord(g.dataset.grade); return; }
   const dr = e.target.closest("[data-drill]"); if (dr) { startDrill(dr.dataset.drill); return; }
   const pw = e.target.closest("[data-pw]"); if (pw) { openWord = +pw.dataset.pw; drill = null; renderShadow(); return; }
-  const lm = e.target.closest("[data-lm]"); if (lm) { listMode = lm.dataset.lm; renderList(); return; }
-  const lc = e.target.closest("[data-lc]"); if (lc) { listCat = lc.dataset.lc; renderList(); return; }
+  const lm = e.target.closest("[data-lm]"); if (lm) { listMode = lm.dataset.lm; listCat = "all"; listStatus = "all"; listMax = LIST_PAGE; listOpen = null; renderList(); return; }
+  const lf = e.target.closest("[data-ls-status]"); if (lf) { listStatus = lf.dataset.lsStatus; listMax = LIST_PAGE; listOpen = null; renderListRows(); return; }
+  const mt = e.target.closest("[data-mouth-toggle]"); if (mt) { stopAudio(); st().mouth = !st().mouth; saveSettings(); if (sounds && curTab === "quiz") renderSounds(); else renderShadow(); return; }
+  const tp = e.target.closest("[data-talk-panel]"); if (tp) { talkPanel = talkPanel === tp.dataset.talkPanel ? "" : tp.dataset.talkPanel; stOpen = pbOpen = true; renderTalk(); return; }
+  const sg = e.target.closest("[data-scene-group]"); if (sg) { sceneGroup = sg.dataset.sceneGroup; sceneMax = SCENE_PAGE; renderSceneRows(); return; }
+  const lo = e.target.closest("[data-ls-open]"); if (lo) { listOpen = listOpen === lo.dataset.lsOpen ? null : lo.dataset.lsOpen; renderListRows(); return; }
   const tg = e.target.closest("[data-today-go]"); if (tg) { tab(tg.dataset.todayGo); window.scrollTo(0, 0); return; }
   if (e.target.closest("[data-five]")) { toggleFive(); return; }
   const lsb = e.target.closest("[data-ls]"); if (lsb) { listenClick(lsb); return; }
-  const cn = e.target.closest("[data-cal]"); if (cn) { calOffset = Math.max(-1, Math.min(0, calOffset + +cn.dataset.cal)); renderToday(); return; }
+  const cn = e.target.closest("[data-cal]"); if (cn) { calOffset = Math.max(-1, Math.min(0, calOffset + +cn.dataset.cal)); renderLog(); return; }
   const fb = e.target.closest("[data-fb]"); if (fb) { openFeedbackFor(fb.dataset.fb); return; }
   const m = e.target.closest("[data-mode]"); if (m) { startQuiz(m.dataset.mode); return; }
   const pr = e.target.closest("[data-practice]"); if (pr) { if (pr.dataset.practice === "compose") startCompose(); if (pr.dataset.practice === "dict") startDict(); if (pr.dataset.practice === "sounds") startSounds(); if (pr.dataset.practice === "weekly") startCompose(weeklyItems(), "weekly"); return; }
@@ -2355,7 +2940,7 @@ function checkCleared() {
     d.c = 1;
     const sc = S.habitScan(h, S.ymd());
     h.best = sc.best;
-    if ($("view-today").hidden) showBanner(`今日の分を終えました。${sc.current}日連続です（「今日」タブで確認できます）。`);
+    if ($("view-today").hidden) showBanner(`今日の分を終えました。${sc.current}日連続です（「今日」で確認できます）。`);
   }
   checkBadges(true);
   saveSettings();
@@ -2385,7 +2970,7 @@ function checkBadges(notify) {
   for (const b of fresh) { got[b.id] = today; badgeNew.add(b.id); }
   if (fresh.length) {
     saveSettings();
-    if (notify && $("view-today").hidden) showBanner(fresh.length === 1 ? `バッジ「${fresh[0].name}」を獲得しました（「今日」タブで確認できます）。` : `バッジを${fresh.length}つ獲得しました：${fresh.map((b) => b.name).join("・")}（「今日」タブで確認できます）。`);
+    if (notify) showBanner(fresh.length === 1 ? `バッジ「${fresh[0].name}」を獲得しました（「記録」の「あゆみ」で確認できます）。` : `バッジを${fresh.length}つ獲得しました：${fresh.map((b) => b.name).join("・")}（「記録」の「あゆみ」で確認できます）。`);
   }
   return fresh;
 }
@@ -2496,12 +3081,8 @@ function listenClick(b) {
   if (k !== "save") { const t = $("ls-title"); if (t && lsForm) lsForm.title = t.value; }
   renderToday();
 }
-function listenCardHTML(today) {
-  const l = st().listen || {};
-  const ws = S.listenWeeks(l, 4, today), cur = ws[ws.length - 1];
-  const RATE = Object.fromEntries(S.LISTEN_RATES);
-  const tested = S.listenTestedThisMonth(l, today);
-  const form = lsForm ? `<div style="display:flex;flex-direction:column;gap:8px">
+function listenFormHTML() {
+  return lsForm ? `<div style="display:flex;flex-direction:column;gap:8px">
       <span class="note">聞いた時間</span>
       <div class="seg" role="group">${S.LISTEN_MIN.map((m) => `<button data-ls="min" data-v="${m}" aria-pressed="${lsForm.min === m}">${m}分</button>`).join("")}</div>
       <span class="note">分かった割合（だいたいで）</span>
@@ -2510,13 +3091,18 @@ function listenCardHTML(today) {
       <label style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" data-ls="test" style="margin-top:3px" ${lsForm.test ? "checked" : ""}><span class="note">初めて聞く回を、字幕なしで聞いた（月1回の確認として残す）</span></label>
       <div class="row"><button class="btn primary" data-ls="save">記録する</button><button class="btn" data-ls="cancel">やめる</button></div>
     </div>` : `<button class="btn" data-ls="open">🎧 聞いたら記録する</button>`;
+}
+function listenCardHTML(today) {
+  const l = st().listen || {};
+  const ws = S.listenWeeks(l, 4, today), cur = ws[ws.length - 1];
+  const RATE = Object.fromEntries(S.LISTEN_RATES);
+  const tested = S.listenTestedThisMonth(l, today);
   const maxMin = Math.max(140, ...ws.map((w) => w.min));
   const rows = ws.map((w) => `<div class="trend"><span class="note">${+w.week.slice(5, 7)}/${+w.week.slice(8)}〜</span><div class="bar"><i style="width:${Math.round((w.min / maxMin) * 100)}%"></i></div><b>${w.min}分</b></div>`).join("");
   const tests = (l.tests || []).slice(0, 6);
   return `<article class="card listen" style="gap:8px">
     <div class="row between"><b>🎧 ながら聞き</b><span class="note">今週 ${cur.min}分${cur.n ? `（${cur.n}回${cur.avg != null ? `・平均 ${RATE[cur.avg] || cur.avg + "%"}` : ""}）` : ""}</span></div>
-    <p class="note" style="margin:0">ポッドキャストなど、アプリの外で聞いた分を記録します。今日のリングには数えません。</p>
-    ${form}
+    <p class="note" style="margin:0">ポッドキャストなど、アプリの外で聞いた分です。記録は「今日」の画面から。今日のリングには数えません。</p>
     ${rows}
     <div><b style="font-size:14px">月1回の確認</b><span class="note" style="display:block">初めて聞く回を字幕なしで聞いて、分かった割合を残します。${tested ? "今月は記録済みです。" : "今月はまだです。"}</span></div>
     ${tests.length ? tests.map((t) => `<p class="note" style="margin:0">${t.d.slice(5).replace("-", "/")}　<b>${esc(RATE[t.rate] || t.rate + "%")}</b>${t.title ? `　${esc(t.title)}` : ""}</p>`).join("") : ""}
@@ -2543,9 +3129,6 @@ function renderToday() {
     ["s", "シャドーイング", "var(--easy)", r.s.total ? `${r.s.done} / ${r.s.total}文` : "今日の分はありません", restNote],
     ["t", "会話", "var(--stress)", `${r.t.done} / ${r.t.total}回`, restNote],
   ].map(([k, name, c, det, extra]) => (extra = r[k].total ? extra : "", `<div class="lg"><span class="sw" style="background:${c}"></span><span class="grow"><b>${name}</b><span class="note">${det}${r[k].p >= 1 && r[k].total ? "　済み" : ""}${extra ? `（${extra}）` : ""}</span></span></div>`)).join("");
-  const ret = S.retentionSummary(st().retention || {}, 1);
-  const wkStart = S.weekOf(today);
-  const daysThisWeek = Object.entries(sc.states).filter(([dt, x]) => dt >= wkStart && x === "done").length + (sc.todayDone ? 1 : 0);
   const after = sc.todayDone ? "今日の分は終わりました" : sc.run > 0 ? `今日を終えると ${sc.run + 1}日連続になります` : "今日を終えると1日目になります";
   const cleared = done ? `<article class="card cleared">
       <h2>${five ? "今日の分（5分だけ）、達成しました" : "今日の30分、達成しました"}</h2>
@@ -2570,7 +3153,7 @@ function renderToday() {
       ${weekDotsHTML(week)}
       <p class="note" style="margin:0">${after}</p>
     </article>
-    ${calendarHTML(h, today, sc)}
+    ${listenMiniHTML(today)}
     </div>
     <div class="today-main">
       ${cleared}
@@ -2583,32 +3166,45 @@ function renderToday() {
         <div class="grow"><label for="five-sw"><b>5分だけモード</b></label><span class="note" style="display:block">忙しい日は、単語・シャドーイング・会話のどれか1つを終えれば1日分にします（今日だけ）</span></div>
         <button id="five-sw" class="switch" role="switch" aria-checked="${five}" data-five><span></span></button>
       </article>
-      ${listenCardHTML(today)}
-      <div class="statrow">
-        <div class="card mini"><span class="note">定着率（今週）</span><b>${ret.total.rate == null ? "—" : ret.total.rate + "%"}</b></div>
-        <div class="card mini"><span class="note">今週の学習日</span><b>${daysThisWeek}日</b></div>
-      </div>
-      <p class="note" style="margin:0">1日分の数え方：3つのリングが埋まる日、または5分だけモードでどれか1つのリングを埋めた日。休んだ日は、週に1枚のお休み券を自動で使い、連続日数は切れません（増えもしません）。</p>
-    </div>
-    <div class="today-more">
-      ${retentionTrendHTML(today)}
-      ${badgesHTML()}
     </div>
   </div>`;
 }
+/* 今日の画面では、ながら聞きは記録するだけ。週ごとの記録と月1回の確認は「記録」の「あゆみ」に出す */
+function listenMiniHTML(today) {
+  const ws = S.listenWeeks(st().listen || {}, 1, today);
+  return `<article class="card listen" style="gap:8px"><div class="row between"><b>🎧 ながら聞き</b><span class="note">今週 ${ws[ws.length - 1].min}分</span></div>${listenFormHTML()}</article>`;
+}
+/* あゆみ（v0.41.0）：カレンダー・定着率・ながら聞き・バッジ。以前は「今日」にあった */
+function logHTML() {
+  if (!loaded) return emptyCard("読み込んでいます", "");
+  const today = S.ymd(), h = habit(), sc = S.habitScan(h, today), wk = S.weekOf(today);
+  const days = Object.entries(sc.states).filter(([dt, x]) => dt >= wk && x === "done").length + (sc.todayDone ? 1 : 0);
+  return `<div class="statrow">
+      <div class="card mini"><span class="note">連続</span><b>${sc.current}日</b><span class="note">最長 ${sc.best}日</span></div>
+      <div class="card mini"><span class="note">今週の学習日</span><b>${days}日</b><span class="note">お休み券 残り${sc.freezeLeft}枚</span></div>
+    </div>
+    ${calendarHTML(h, today, sc)}
+    ${retentionTrendHTML(today)}
+    ${listenCardHTML(today)}
+    ${badgesHTML()}
+    <p class="note" style="margin:0">1日分の数え方：3つのリングが埋まる日、または5分だけモードでどれか1つのリングを埋めた日。休んだ日は、週に1枚のお休み券を自動で使い、連続日数は切れません（増えもしません）。</p>`;
+}
+function renderLog() { checkBadges(false); if ($("list-log")) $("list-log").innerHTML = logHTML(); }
 
 /* ---------- 起動 ---------- */
 async function load() {
-  const d = await api("state");
-  data = d;
+  // 直結の4択の表（端末に無くても学習は続けられるので、失敗しても止めない）
+  const [d, tbl] = await Promise.all([api("state"), fetch("/seed/direct.json").then((r) => (r.ok ? r.json() : {})).catch(() => ({}))]);
+  data = d; direct = tbl || {};
   // フレーズ帳の表現は、シャドーイングの会話文として出題する（新しい文より先に出るよう order を小さく）
   data.phrases = d.phrases || [];
+  data.stories = d.stories || []; data.storyTopics = d.storyTopics || []; // 持ちネタ（v0.33.0）
   data.cards.compose = data.cards.compose || {}; data.cards.dict = data.cards.dict || {};
   data.sentences = [...(d.sentences || []), ...data.phrases.map(phraseToSentence)];
   data.settings = { ...defaults, ...(d.settings || {}) };
   // v0.20.0：新しい単語の初期値を10語から5語に。以前の初期値のままの人だけ一度だけ直す（自分で変えた人はそのまま）
   if (!st().wordPlan) {
-    if (st().newPerDay === 10) { st().newPerDay = 5; showBanner("単語の覚え方を変えました：新しい単語は1日5語に（設定タブで変えられます）。意味は4択で答え、一度覚えた単語は日本語から英語を言う練習になります。"); }
+    if (st().newPerDay === 10) { st().newPerDay = 5; showBanner("単語の覚え方を変えました：新しい単語は1日5語に（設定で変えられます）。意味は4択で答え、一度覚えた単語は日本語から英語を言う練習になります。"); }
     st().wordPlan = 2; saveSettings();
   }
   // v0.21.0：覚えた単語の復習に「聞いて意味を選ぶ」を混ぜる。一度だけお知らせする

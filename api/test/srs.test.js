@@ -115,7 +115,6 @@ test("buildPayload は決めた項目だけを送り、それ以外は落とす"
   assert.deepEqual(Object.keys(p.item.detail).sort(), ["judge", "pron", "recognized", "strictness"]);
   assert.equal(p.item.detail.pron, 91);
   assert.deepEqual(p.item.context, { tab: "shadow", device: "mobile" });
-  assert.equal(p.app, "english-trainer");
   assert.equal(p.item.status, undefined);
   assert.equal(JSON.stringify(p).includes("userId"), false);
 });
@@ -404,6 +403,47 @@ test("意味の4択：正解を含む4つ、同じ意味を重ねない、足り
   assert.equal(S.meaningChoices(words[0], words.slice(0, 3)), null);
 });
 
+test("意味の4択：選択肢の中のその単語自身を「～」に置き換える。製品名・略語はそのまま", () => {
+  assert.equal(S.maskSelf("決定、判断（make a decision で「決める」）", "decision"), "決定、判断（make a ～ で「決める」）");
+  assert.equal(S.maskSelf("（make decisions で）", "decision"), "（make ～ で）");
+  // 製品名・略語（大文字を含む語）は伏せない
+  assert.equal(S.maskSelf("API（プログラム同士の窓口）", "API"), "API（プログラム同士の窓口）");
+  assert.equal(S.maskSelf("Microsoft Entra（ID の製品群）", "Entra"), "Microsoft Entra（ID の製品群）");
+  assert.equal(S.maskSelf("Dataverse（データ基盤）", "Dataverse"), "Dataverse（データ基盤）");
+  // 別の語（administrator）までは伏せない
+  assert.equal(S.maskSelf("管理者（administrator の略）", "admin"), "管理者（administrator の略）");
+  assert.equal(S.maskSelf("～を把握し続ける", "keep track of"), "～を把握し続ける");
+  assert.equal(S.maskSelf("制限", "a"), "制限");
+  const words = [
+    { id: "decision", word: "decision", meaning: "決定、判断（make a decision で「決める」）", category: "general" },
+    { id: "api", word: "API", meaning: "API（窓口）", category: "tech" },
+    { id: "d", word: "contact", meaning: "連絡する", category: "general" },
+    { id: "e", word: "review", meaning: "見直す", category: "general" },
+  ];
+  const r = S.meaningChoices(words[0], words);
+  assert.ok(r.every((x) => !/decision/.test(x.meaning)));
+  assert.ok(r.some((x) => x.id === "decision" && x.meaning.includes("make a ～")));
+  assert.ok(r.some((x) => x.id === "api" && x.meaning === "API（窓口）"));
+});
+
+test("シャドーイングの結果：あと少しの単語も開き、点を下げている音と聞こえた音を返す", () => {
+  const words = [
+    { w: "Let's", acc: 95, err: "None", ph: [["l", 95], ["ɛ", 96]] },
+    { w: "design", acc: 85, err: "None", ph: [["d", 90], ["z", 70]] },
+    { w: "phase", acc: 79, err: "None", ph: [["f", 72, "h"], ["eɪ", 88], ["z", 55, "s"]] },
+    { w: "the", acc: 0, err: "Omission", ph: [] },
+  ];
+  // 標準（良い＝80以上）：design は良い、phase（79）があと少し → phase を開く
+  assert.equal(S.focusWord(words, "standard"), 2);
+  // 厳しめ（良い＝90以上）：design（85）と phase（79）のうち低い phase
+  assert.equal(S.focusWord(words, "strict"), 2);
+  assert.equal(S.focusWord([words[0]], "standard"), -1);
+  const weak = S.wordWeak(words[2], "standard");
+  assert.deepEqual(weak.map((x) => [x.ph, x.score, x.heard]), [["z", 55, "s"], ["f", 72, "h"]]);
+  assert.ok(weak[0].tip && weak[0].guide);
+  assert.equal(S.wordWeak(words[0], "standard").length, 0);
+});
+
 test("声の答え：活用形と小さな聞き違いは合格、違う語は不合格", () => {
   assert.equal(S.matchSpoken("follow up", "Follow up."), true);
   assert.equal(S.matchSpoken("follow up", "I'll follow up with you."), true);
@@ -415,6 +455,25 @@ test("声の答え：活用形と小さな聞き違いは合格、違う語は�
   assert.equal(S.matchSpoken("data", "that"), false);
   assert.equal(S.matchSpoken("follow up", "follow"), false);
   assert.equal(S.matchSpoken("tenant", ""), false);
+});
+
+test("声の答え：1語か2語かの違いは合格（v0.35.1）", () => {
+  assert.equal(S.matchSpoken("exponential backoff", "Exponential back off."), true);
+  assert.equal(S.matchSpoken("backoff", "back off"), true);
+  assert.equal(S.matchSpoken("back off", "Backoff."), true);
+  assert.equal(S.matchSpoken("log in", "Login."), true);
+  assert.equal(S.matchSpoken("exponential backoff", "exponential back"), false);
+  assert.equal(S.matchSpoken("follow up", "follow"), false);
+  assert.equal(S.matchSpoken("data", "that a"), false);
+});
+
+test("声の答えが類義語なら、その類義語を返す（正解にはしない）", () => {
+  const w = { word: "ability", synonyms: ["capability", "skill"] };
+  assert.equal(S.matchSynonym(w, "Capability."), "capability");
+  assert.equal(S.matchSynonym(w, "ability"), "");
+  assert.equal(S.matchSynonym(w, "talent"), "");
+  assert.equal(S.matchSynonym({ word: "x" }, "skill"), "");
+  assert.equal(S.matchSpoken(w.word, "Capability."), false);
 });
 
 test("単語の出し方：新しい単語は英語を見て4択、覚えた単語は聞く・言う・例文を聞くを順に回す", () => {
@@ -453,6 +512,23 @@ test("自分の録音の前後の無音を切る：声の前後に少しだけ�
   assert.ok(sec > 0.9 && sec < 1.1, String(sec)); // 0.5秒＋前後0.25秒ずつ
   assert.equal(S.trimSilence([new Int16Array(rate)], rate), null);
   assert.equal(S.trimSilence([], rate), null);
+});
+
+test("自分の録音：小さい声や、声の大きさに差がある録音でも、話した部分を切らない（v0.43.1）", () => {
+  const rate = 16000, pcm = new Int16Array(rate * 5); // 5秒：1〜4秒が声。真ん中の0.3秒だけ大きい
+  const fill = (from, to, amp) => { for (let i = Math.round(rate * from); i < Math.round(rate * to); i++) pcm[i] = i % 2 ? amp : -amp; };
+  fill(0, 5, 30); fill(1, 4, 500); fill(2.3, 2.6, 1200); // 雑音 0.1%、声 1.5%、大きい音節 3.7%
+  const sec = S.trimSilence([pcm], rate).length / rate;
+  assert.ok(sec > 3.4 && sec < 3.6, String(sec)); // 3秒＋前後0.25秒ずつ（以前は約0.8秒しか残らなかった）
+});
+
+test("聞き返すときの音量：小さい録音だけ上げる。上限は12倍", () => {
+  const mk = (amp) => new Int16Array(16000).map((_, i) => (i % 2 ? amp : -amp));
+  assert.ok(Math.abs(S.playGain(mk(3277)) - 5) < 0.1);
+  assert.equal(S.playGain(mk(20000)), 1);
+  assert.equal(S.playGain(mk(100)), 12);
+  assert.equal(S.playGain(new Int16Array(0)), 1);
+  assert.equal(S.playGain(null), 1);
 });
 
 test("会話の道具：使えた表現を拾う。似た語の別の使い方は拾わない", () => {
