@@ -11,33 +11,23 @@
 <link rel="stylesheet" href="style.css">
 <script src="https://cdn.jsdelivr.net/npm/microsoft-cognitiveservices-speech-sdk@1.53.0/distrib/browser/microsoft.cognitiveservices.speech.sdk.bundle-min.js" defer></script>
 <script src="srs.js" defer></script>
+<script src="mouth.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
 <div class="wrap">
-  <header>
-    <div class="toprow">
-      <span class="eyebrow">English Trainer</span>
-      <span class="row" style="gap:12px"><button class="linkbtn" id="open-idea">ご意見・要望</button><a class="note" href="/logout">サインアウト</a><span class="note" id="app-ver"></span></span>
-    </div>
-    <h1>今日の30分</h1>
-    <div class="stats">
-      <span class="chip">単語 復習 <b id="s-wrev">0</b></span>
-      <span class="chip">単語 新規 <b id="s-wnew">0</b></span>
-      <span class="chip">文 <b id="s-sent">0</b></span>
-      <span class="chip">会話 <b id="s-talk">1</b></span>
-    </div>
+  <header id="top">
+    <h1 id="page-title">今日</h1>
+    <button class="gear" id="nav-settings" data-nav="settings" aria-label="設定"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
+    <div class="toprow" id="top-links"><button class="linkbtn" id="open-idea">ご意見・要望</button><a class="note" href="/logout">サインアウト</a><span class="note" id="app-ver"></span></div>
   </header>
 
-  <nav role="tablist">
-    <button role="tab" id="tab-today" aria-selected="true">今日</button>
-    <button role="tab" id="tab-study" aria-selected="false">単語</button>
-    <button role="tab" id="tab-shadow" aria-selected="false">シャドーイング</button>
-    <button role="tab" id="tab-talk" aria-selected="false">会話</button>
-    <button role="tab" id="tab-quiz" aria-selected="false">練習</button>
-    <button role="tab" id="tab-list" aria-selected="false">一覧</button>
-    <button role="tab" id="tab-settings" aria-selected="false">設定</button>
-  </nav>
+  <!-- 練習中（全画面）の見出し：×・進み具合・残り -->
+  <div class="focusbar" id="focusbar" hidden>
+    <button class="gear" id="focus-close" aria-label="練習をやめて戻る"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    <div class="grow"><span id="focus-title"></span><div class="fbar" id="focus-track"><i id="focus-fill"></i></div></div>
+    <span class="focus-rest" id="focus-rest"></span>
+  </div>
 
   <div id="update" class="banner update" role="status" hidden><span id="update-text"></span> <button class="btn" id="update-btn">更新する</button></div>
   <div id="banner" class="banner" hidden></div>
@@ -51,6 +41,13 @@
   <section id="view-settings" hidden></section>
 </div>
 
+<nav class="bottomnav" id="bottomnav" aria-label="メイン"><div>
+  <button data-nav="today" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>今日</button>
+  <button data-nav="quiz"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="13" height="12" rx="2"/><path d="M8 4h10a2 2 0 0 1 2 2v10"/></svg>練習</button>
+  <button data-nav="talk"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H11l-5 4v-4H4z"/></svg>会話</button>
+  <button data-nav="list"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>記録</button>
+</div></nav>
+
 <dialog id="fb" aria-labelledby="fb-title">
   <form method="dialog" class="fbform" id="fb-form">
     <h2 id="fb-title">フィードバック</h2>
@@ -63,6 +60,22 @@
     <div class="row between">
       <button class="btn" value="cancel" formnovalidate>やめる</button>
       <button class="btn primary" style="width:auto" id="fb-send" value="send">送る</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="ph-edit" aria-labelledby="ph-edit-title">
+  <form method="dialog" class="fbform" id="ph-edit-form">
+    <h2 id="ph-edit-title">フレーズを直す</h2>
+    <label for="ph-edit-text" class="note">英文（2〜30語）</label>
+    <textarea id="ph-edit-text" rows="3" maxlength="200" autocapitalize="sentences" spellcheck="true" lang="en"></textarea>
+    <label for="ph-edit-ja" class="note">訳（任意）</label>
+    <textarea id="ph-edit-ja" rows="2" maxlength="200"></textarea>
+    <p class="note" style="margin:0">uh・um などのつなぎ言葉は、保存するときに取り除きます。練習の記録（次回の予定・最高点）はそのまま残ります。</p>
+    <p class="note" id="ph-edit-err" hidden></p>
+    <div class="row between">
+      <button class="btn" value="cancel" formnovalidate>やめる</button>
+      <button class="btn primary" style="width:auto" id="ph-edit-save" value="save">保存する</button>
     </div>
   </form>
 </dialog>

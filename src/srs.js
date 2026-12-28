@@ -142,10 +142,24 @@
       const k = norm(w[field]);
       if (!k || seen.has(k)) continue;
       if (field === "translation" && [...seen].some((x) => near(x, k))) continue;
-      seen.add(k); picks.push({ id: w.id, meaning: w[field] });
+      seen.add(k); picks.push({ id: w.id, meaning: show(w) });
     }
     if (picks.length < n - 1) return null; // 単語が少なくて4択が作れない
-    return shuffle([{ id: word.id, meaning: word[field] }, ...picks]);
+    return shuffle([{ id: word.id, meaning: show(word) }, ...picks]);
+    // 意味の4択では、選択肢の中にその単語自身（make a decision、API（…）など）が出ると、聞いて選ぶ問題で答えが分かってしまう。
+    // 4つの選択肢すべてで、それぞれ自分の単語を「～」に置き換える（正解だけが「～」にならないように）
+    function show(w) { return field === "meaning" ? maskSelf(w[field], w.word) : w[field]; }
+  }
+  /** text の中の word（句も可。-s・-ed などの語尾も含む）を「～」に置き換える */
+  // 製品名・略語（API・Dataverse・Entra など、大文字を含む語）は伏せない。意味の中の名前が答えの手がかりではなく、
+  // 伏せると正しい選択肢として読めなくなるため（利用者のフィードバック、2026-12-01）。
+  // 語尾は活用形（-s・-es・-ed・-d・-ing）だけ含める（admin が administrator まで伏せられないように）
+  function maskSelf(text, word) {
+    const parts = String(word || "").trim().split(/\s+/).filter(Boolean);
+    if (!text || !parts.length || parts.join("").length < 2) return text;
+    if (/[A-Z]/.test(parts.join(""))) return text;
+    const re = new RegExp("\\b" + parts.map(escRe).join("\\s+") + "(?:s|es|ed|d|ing)?\\b", "gi");
+    return String(text).replace(re, "～");
   }
   /** 意味の4択（選択肢は { id, meaning }） */
   const meaningChoices = (word, words, n = 4, rand = Math.random) => choicesBy("meaning", word, words, n, rand);
@@ -167,6 +181,110 @@
     return "listen";
   }
 
+  /* ---------- 会話の場面（v0.41.0） ---------- */
+  /** 今日のおすすめ：今日届いた場面 → 最近7日 → ほか、の順に、まだ話していないもの。全部話していれば、いちばん前に話したもの。
+   *  同じ日は同じ場面を出す（「ほか」の中では日付から決める）。played は { 場面の ID: 最後に話した日 } */
+  function recommendScene(scenes, played, today) {
+    if (!scenes || !scenes.length) return null;
+    const p = played || {}, week = addDays(today, -7);
+    const fresh = scenes.filter((x) => !p[x.id]);
+    const day = fresh.find((x) => x.added === today);
+    if (day) return day;
+    const recent = fresh.filter((x) => x.added && x.added >= week && x.added < today).sort((a, b) => (a.added < b.added ? 1 : a.added > b.added ? -1 : 0));
+    if (recent.length) return recent[0];
+    if (fresh.length) { let h = 0; for (const c of today) h = (h * 31 + c.charCodeAt(0)) >>> 0; return fresh[h % fresh.length]; }
+    return scenes.slice().sort((a, b) => (p[a.id] < p[b.id] ? -1 : p[a.id] > p[b.id] ? 1 : 0))[0];
+  }
+  /** 話した場面を記録する。設定が大きくならないよう、新しい順に limit 件まで */
+  function markPlayed(played, id, today, limit = 150) {
+    const all = { ...(played || {}), [id]: today };
+    return Object.fromEntries(Object.entries(all).sort((a, b) => (a[1] < b[1] ? 1 : a[1] > b[1] ? -1 : a[0] === id ? -1 : b[0] === id ? 1 : 0)).slice(0, limit));
+  }
+  /** 場面の検索：題名・目的・分野・使ってみたい表現。空白で区切った語をすべて含むもの */
+  function findScenes(scenes, { q = "", group = "all" } = {}) {
+    const ts = foldText(q).split(" ").filter(Boolean);
+    return scenes.filter((x) => {
+      if (group !== "all" && (x.group || "その他") !== group) return false;
+      const t = foldText([x.title, x.goal_ja, x.group, (x.targets || []).join(" ")].join(" "));
+      return ts.every((w) => t.includes(w));
+    });
+  }
+
+  /* ---------- 一覧の検索（v0.39.0） ---------- */
+  /** 覚え具合：new 未学習／weak 苦手／learn 学習中／done 定着。
+   *  単語は「もう一度」の直後か、3回以上忘れてまだ定着していないものが苦手。文は最高点が80点未満なら苦手、90点以上で定着 */
+  function itemStatus(kind, card) {
+    if (!card) return "new";
+    if (kind === "sentence") return card.best >= 90 ? "done" : (card.best ?? 0) < 80 ? "weak" : "learn";
+    if (card.interval >= 21) return "done";
+    return (card.lapses > 0 && !card.reps) || card.lapses >= 3 ? "weak" : "learn";
+  }
+  /** 比べるために文字をそろえる：全角と半角・大文字と小文字・カタカナとひらがな・空白の数の違いをなくす */
+  const foldText = (t) => String(t || "").normalize("NFKC").toLowerCase().replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60)).replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim();
+  /** 検索での近さ（小さいほど近い）。見つからなければ -1。空白で区切った語は、すべて含むものだけ
+   *  0 完全に一致、1 前方一致、2 見出しに含む、3 意味・訳に含む、4 類義語・場面に含む */
+  function searchRank(kind, item, query) {
+    const q = foldText(query);
+    if (!q) return 0;
+    const f = (kind === "sentence" ? [item.text, item.ja, item.scene] : [item.word, item.meaning, (item.synonyms || []).join(" / ")]).map(foldText);
+    if (f[0] === q) return 0;
+    if (f[0].startsWith(q)) return 1;
+    let worst = 0;
+    for (const t of q.split(" ")) {
+      const i = f.findIndex((x) => x.includes(t));
+      if (i < 0) return -1;
+      worst = Math.max(worst, i + 2);
+    }
+    return worst;
+  }
+  /** 一覧：検索・覚え具合・種類でしぼり、近い順 → 次の復習が近い順 → 未学習（教材の順）に並べる。counts は覚え具合ごとの件数（しぼる前） */
+  function listItems(kind, items, cards, { q = "", status = "all", category = "all" } = {}) {
+    const counts = { all: 0, weak: 0, learn: 0, done: 0, new: 0 }, rows = [];
+    items.forEach((item, i) => {
+      if (category !== "all" && item.category !== category) return;
+      const rank = searchRank(kind, item, q);
+      if (rank < 0) return;
+      const card = cards[item.id], s = itemStatus(kind, card);
+      counts.all++; counts[s]++;
+      if (status !== "all" && status !== s) return;
+      rows.push({ item, card, status: s, rank, due: card ? card.due || 0 : Infinity, order: item.order ?? i });
+    });
+    rows.sort((a, b) => a.rank - b.rank || (a.due === b.due ? 0 : a.due - b.due) || a.order - b.order);
+    return { rows, counts };
+  }
+
+  /* ---------- 直結の4択（v0.38.0、50語の試作） ----------
+     音 → 絵文字／やさしい英語。日本語を介さずに意味を選ぶ。表は src/seed/direct.json（キーは小文字の単語） */
+  const DIRECT_FROM = 3; // reps がこれ以上（何度か続けて答えられた単語）から
+  const directOf = (word, table) => (table && word && table[String(word.word).toLowerCase()]) || null;
+  /** 直結で出すか：表にある単語で、reps 3・5・9・11・13 …（7・15 … は例文を聞く形を残す） */
+  function isDirectTurn(card, word, table) {
+    const r = (card && card.reps) || 0;
+    return !!directOf(word, table) && r >= DIRECT_FROM && r % 2 === 1 && r % 8 !== 7;
+  }
+  /** 選択肢は同じ種類（絵文字どうし・英語どうし）でそろえ、意味の近い組（near）は並べない。4つ作れなければ null */
+  function directChoices(word, words, table, n = 4, rand = Math.random) {
+    const me = directOf(word, table);
+    if (!me) return null;
+    const kind = me.emoji ? "emoji" : "en";
+    const near = new Set(me.near || []);
+    const pool = words.filter((w) => w.id !== word.id && String(w.word).toLowerCase() !== String(word.word).toLowerCase())
+      .map((w) => ({ id: w.id, d: directOf(w, table) }))
+      .filter((x) => x.d && x.d[kind] && x.d[kind] !== me[kind] && !(x.d.near || []).some((g) => near.has(g)));
+    const shuffle = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+    const picks = shuffle(pool).slice(0, n - 1).map((x) => ({ id: x.id, meaning: x.d[kind] }));
+    if (picks.length < n - 1) return null;
+    return shuffle([{ id: word.id, meaning: me[kind] }, ...picks]);
+  }
+  /** 試作の効果を見るための記録：直結（direct）と日本語（ja）で、正解数と、正解までの時間の合計。15秒を超えた回は時間に入れない */
+  function directLogAdd(log, kind, ok, ms) {
+    const x = { n: 0, ok: 0, timed: 0, ms: 0, ...((log || {})[kind] || {}) };
+    x.n++;
+    if (ok) { x.ok++; if (ms > 0 && ms <= 15000) { x.timed++; x.ms += Math.round(ms); } }
+    return { ...(log || {}), [kind]: x };
+  }
+  const directAvg = (x) => (x && x.timed ? Math.round(x.ms / x.timed / 100) / 10 : null);
+
   /** 声で答えた英語が、目当ての単語（句）と合っているか。活用形（-s・-ed・-ing など）と小さな聞き違いは許す */
   function matchSpoken(target, heard) {
     const toks = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9' -]/g, " ").replace(/-/g, " ").split(/\s+/).filter(Boolean);
@@ -185,7 +303,24 @@
       return w.length >= 5 && dist(w, g) <= 1;
     };
     for (let i = 0; i + want.length <= got.length; i++) if (want.every((w, k) => same(w, got[i + k]))) return true;
+    // 1語か2語かの違いは許す（backoff ↔ back off、log in ↔ login）。空白を除いて、続いた語のまとまりと比べる
+    const wj = want.join("");
+    if (wj.length >= 5) {
+      for (let i = 0; i < got.length; i++) {
+        let gj = "";
+        for (let n = 1; n <= want.length + 2 && i + n <= got.length; n++) {
+          gj += got[i + n - 1];
+          if (gj.length > wj.length + 3) break;
+          if (same(wj, gj)) return true;
+        }
+      }
+    }
     return false;
+  }
+  /** 声の答えが目当ての単語ではなく、その類義語だったとき、その類義語を返す（なければ ""）。正解にはしない（v0.35.1） */
+  function matchSynonym(word, heard) {
+    if (!word || matchSpoken(word.word, heard)) return "";
+    return (word.synonyms || []).find((s) => s && s.toLowerCase() !== String(word.word).toLowerCase() && matchSpoken(s, heard)) || "";
   }
 
   /**
@@ -609,9 +744,32 @@
     const w = ref.find((x) => normWord(x.w) === t) || (ref.length === 1 ? ref[0] : null);
     if (!w) return null;
     const c = wordClass(w, name);
-    const weak = (w.ph || []).filter(([, a]) => a < L.ok).sort((a, b) => a[1] - b[1]).slice(0, 2)
+    return { acc: c === "omit" ? 0 : w.acc, pass: c === "ok", level: c === "omit" ? "ng" : c, ph: w.ph || [], weak: wordWeak(w, name) };
+  }
+
+  /**
+   * 単語の中で点が低い音（採点の厳しさの「良い」より下）を、低い順に最大 n 個。どの音で点が下がったかを示すため（v0.30.0）。
+   * heard：話された音の第1候補がお手本と違うとき（nBestPhonemeCount を指定したときだけ）。fix：その組み合わせの直し方
+   */
+  function wordWeak(w, name = "strict", n = 2) {
+    const L = level(name);
+    return ((w && w.ph) || []).filter(([, a]) => typeof a === "number" && a < L.ok).sort((a, b) => a[1] - b[1]).slice(0, n)
       .map(([ph, score, heard]) => ({ ph, score, ...(heard ? { heard, fix: contrastTip(ph, heard) } : {}), tip: tipFor(ph), guide: guideFor(ph) }));
-    return { acc: c === "omit" ? 0 : w.acc, pass: c === "ok", level: c === "omit" ? "ng" : c, ph: w.ph || [], weak };
+  }
+
+  /**
+   * シャドーイングの結果で、最初に音ごとの点を開いておく単語の位置。
+   * 「要練習」だけでなく「あと少し」も対象にし、いちばん点の低い単語を選ぶ（言い落とし・余分な語・音素のない語は除く）。なければ -1。
+   * 以前は「要練習」の単語だけを開いていたため、「あと少し」で止まる単語（例：phase 79点）の原因の音が見えなかった（2026-11-30）
+   */
+  function focusWord(words, name = "strict") {
+    let best = -1;
+    (words || []).forEach((w, i) => {
+      const c = wordClass(w, name);
+      if ((c !== "ng" && c !== "mid") || w.err === "Omission" || w.err === "Insertion" || !(w.ph && w.ph.length)) return;
+      if (best < 0 || (w.acc ?? 0) < (words[best].acc ?? 0)) best = i;
+    });
+    return best;
   }
 
   /**
@@ -676,25 +834,44 @@
   /** 聞き返し・確かめの表現を使ったか（発言1つ） */
   const isClarify = (text) => toolsUsed([text]).some((t) => t.kind === "clarify" || t.kind === "confirm");
 
+  /** 録音（Int16Array）の 20ms ごとの最大振幅（0〜32768）を並べる。録音の切り出しと音量合わせで使う */
+  function framePeaks(all, rate) {
+    const fr = Math.max(1, Math.round(rate * 0.02)), peaks = [];
+    for (let i = 0; i < all.length; i += fr) {
+      let m = 0; for (let j = i; j < Math.min(all.length, i + fr); j++) { const a = Math.abs(all[j]); if (a > m) m = a; }
+      peaks.push(m);
+    }
+    return { fr, peaks, sorted: [...peaks].sort((a, b) => a - b) };
+  }
+  const pct = (sorted, p) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))] || 0;
+
   /**
    * 自分の録音を聞き返すとき用に、前後の無音を切る（v0.22.0）。押して話す方式では、話し始めるまでの待ちが長くなりがちなため。
-   * chunks：Int16Array の配列（16kHz）。20ms ごとの最大振幅が thr（0〜1）を超えた最初と最後の区間の前後に pad 秒を残す。
-   * 声がまったくなければ null
+   * chunks：Int16Array の配列（16kHz）。20ms ごとの最大振幅が境目を超えた最初と最後の区間の前後に pad 秒を残す。
+   * 境目は録音ごとに決める（v0.43.1。3% の固定だと、小さい声の録音では大きい音節の前後しか残らなかった）：
+   * 周りの雑音（小さい方から20%の区間）の2.5倍。ただし、声の大きさ（95%の区間）の15%と 3% を上限にする。
+   * 迷ったら切らずに残す。声がまったくなければ（どの区間も floor 以下）null
    */
-  function trimSilence(chunks, rate = 16000, thr = 0.03, pad = 0.25) {
+  function trimSilence(chunks, rate = 16000, floor = 0.01, pad = 0.25) {
     const n = (chunks || []).reduce((s, c) => s + c.length, 0);
     if (!n) return null;
     const all = new Int16Array(n); let o = 0;
     for (const c of chunks) { all.set(c, o); o += c.length; }
-    const fr = Math.max(1, Math.round(rate * 0.02)), lim = thr * 32768;
-    let first = -1, last = -1;
-    for (let i = 0; i < n; i += fr) {
-      let m = 0; for (let j = i; j < Math.min(n, i + fr); j++) { const a = Math.abs(all[j]); if (a > m) m = a; }
-      if (m >= lim) { if (first < 0) first = i; last = Math.min(n, i + fr); }
-    }
-    if (first < 0) return null;
+    const { fr, peaks, sorted } = framePeaks(all, rate);
+    if (sorted[sorted.length - 1] < floor * 32768) return null;
+    const loud = pct(sorted, 0.95) || sorted[sorted.length - 1];
+    const lim = Math.max(1, Math.min(pct(sorted, 0.2) * 2.5, loud * 0.15, 0.03 * 32768));
+    const first = peaks.findIndex((m) => m >= lim);
+    let last = peaks.length - 1; while (peaks[last] < lim) last--;
     const p = Math.round(pad * rate);
-    return all.slice(Math.max(0, first - p), Math.min(n, last + p));
+    return all.slice(Math.max(0, first * fr - p), Math.min(n, (last + 1) * fr + p));
+  }
+
+  /** 聞き返すときの音量の倍率（v0.43.1）。小さい録音だけ、声の大きさが 50% になるまで上げる（最大12倍）。下げることはない */
+  function playGain(pcm, rate = 16000) {
+    if (!pcm || !pcm.length) return 1;
+    const loud = pct(framePeaks(pcm, rate).sorted, 0.95) / 32768;
+    return loud > 0 ? Math.max(1, Math.min(12, 0.5 / loud)) : 1;
   }
 
   function audioProfile(chunks, rate = 16000) {
@@ -1036,5 +1213,5 @@
     return BADGES.map(([id, name, desc, key, goal]) => { const cur = Math.max(0, +((c || {})[key]) || 0); return { id, name, desc, cur: Math.min(cur, goal), goal, done: cur >= goal }; });
   }
 
-  return { wordHint, HINT_GRADES, LISTEN_MIN, LISTEN_RATES, LISTEN_WEEKS, LISTEN_TESTS, listenAdd, listenWeeks, listenTestedThisMonth, retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, meaningChoices, exampleChoices, wordMode, matchSpoken, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, understood, GRADUATE_AT, practiceCount, graduate, talkUnderstood, pronFeedback, wordDrill, drillChunk, speakNumbers, trimSilence, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
+  return { wordHint, HINT_GRADES, LISTEN_MIN, LISTEN_RATES, LISTEN_WEEKS, LISTEN_TESTS, listenAdd, listenWeeks, listenTestedThisMonth, retentionWeeks, habitMonth, BADGES, badgeStatus, cmpVersion, parseChangelog, newerVersions, addDays, weekOf, HABIT_KEEP, habitRings, habitFiveP, habitFiveNext, habitCounts, habitScan, habitWeek, habitFold, PAUSE_NEW_AT, capNew, REVIEW_CAP, PAUSE_NEW_SENT_AT, capReviews, isReverse, cloze, maskSelf, meaningChoices, exampleChoices, wordMode, recommendScene, markPlayed, findScenes, itemStatus, foldText, searchRank, listItems, DIRECT_FROM, isDirectTurn, directChoices, directLogAdd, directAvg, matchSpoken, matchSynonym, DAY, startOfDay, ymd, weekStart, recordRetention, retentionSummary, nextState, applyTalkUse, pickSpacedWords, weakSounds, dictTokens, dictationDiff, dictationGrade, interleave, buildQueue, gradeFromScore, parsePron, prosodyNotes, wordClass, judgeScore, understood, GRADUATE_AT, practiceCount, graduate, talkUnderstood, pronFeedback, wordDrill, wordWeak, focusWord, drillChunk, speakNumbers, trimSilence, playGain, TOOL_KINDS, CONV_TOOLS, toolsUsed, isClarify, audioProfile, PHONEME_TIPS, PHONEME_GUIDE, normPh, guideFor, tipFor, contrastTip, STRICTNESS };
 });
